@@ -10,6 +10,10 @@
 #include "strata/net/stage_link.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,12 +30,18 @@ int main(int argc, char** argv) {
     const int port = std::atoi(argv[1]);
     std::string bind = "127.0.0.1";
     int64_t chunk = 3072, n_embd = 2560, hc = 4;
+    // --delay-ms L --depth K (Arinko-inc, STRATA_RELAY_WIN_DEPTH's check): a stand-in for a relay plus its next worker -
+    // a late window (kStageSlotKeepAll / kStageSlotDeferred) is answered L ms after it came, up to K - 1 of them out
+    // at once (K - 2 more reply buffers: StageBuffers::slot_out), so its latency is longer than its pace.  0: at once
+    int64_t delay_ms = 0, depth = 2;
     for (int i = 2; i + 1 < argc; i += 2) {
         const std::string a = argv[i];
         if (a == "--bind") bind = argv[i + 1];
         else if (a == "--chunk") chunk = std::atoll(argv[i + 1]);
         else if (a == "--n-embd") n_embd = std::atoll(argv[i + 1]);
         else if (a == "--hc") hc = std::atoll(argv[i + 1]);
+        else if (a == "--delay-ms") delay_ms = std::atoll(argv[i + 1]);
+        else if (a == "--depth") depth = std::max<int64_t>(2, std::min<int64_t>(2 + kStageSlotOutMax, std::atoll(argv[i + 1])));
     }
     const int64_t D = hc * n_embd, HBF = hc * n_embd + n_embd + hc;   // Verifier::handoff_floats
     const int kMaxT = 8;
@@ -49,6 +59,15 @@ int main(int argc, char** argv) {
     buf.pf_floats = (size_t) (chunk * D);
     buf.handoff_floats = HBF;
     buf.pf_row_floats = D;
+    std::vector<std::vector<float>> more((size_t) (depth - 2), std::vector<float>(run_in.size()));
+    for (size_t b = 0; b < more.size(); ++b) buf.slot_out[b] = more[b].data();
+    struct Held {
+        std::vector<float> rows;
+        std::chrono::steady_clock::time_point due;
+    };
+    std::mutex hmu;
+    std::deque<Held> held;   // the late windows not answered yet, oldest first
+    int held_max = 0;
 
     long long n_run = 0;   // the SlotRuns of this connection (the relay tags them 1, 2, ...)
     StageHandlers h;
@@ -89,10 +108,37 @@ int main(int argc, char** argv) {
             sl += (t ? "," : "") + std::to_string(slots[t]);
             ps += (t ? "," : "") + std::to_string((long long) pos[t]);
         }
-        std::fprintf(stderr, "sink: run n=%lld flags=%lld slots=%s pos=%s\n", (long long) ++n_run, (long long) flags,
-                     sl.c_str(), ps.c_str());
+        int out = 0;
+        if (delay_ms > 0 && (flags & (kStageSlotKeepAll | kStageSlotDeferred)) != 0) {
+            Held hw;
+            hw.rows.assign(run_in.data(), run_in.data() + (size_t) S * (size_t) HBF);
+            hw.due = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms);
+            std::lock_guard<std::mutex> lk(hmu);
+            held.push_back(std::move(hw));
+            out = (int) held.size();
+            held_max = std::max(held_max, out);
+        }
+        std::fprintf(stderr, "sink: run n=%lld flags=%lld slots=%s pos=%s out=%d\n", (long long) ++n_run,
+                     (long long) flags, sl.c_str(), ps.c_str(), out);
         return true;
     };
+    if (delay_ms > 0)
+        h.slot_run_reply = [&](int S, float* rows_out, std::string& err) {
+            Held hw;
+            {
+                std::lock_guard<std::mutex> lk(hmu);
+                if (held.empty()) { err = "sink: no late window"; return false; }
+                hw = std::move(held.front());
+            }
+            std::this_thread::sleep_until(hw.due);
+            {
+                std::lock_guard<std::mutex> lk(hmu);
+                held.pop_front();
+            }
+            if (hw.rows.size() != (size_t) S * (size_t) HBF) { err = "sink: the late windows are out of step"; return false; }
+            std::memcpy(rows_out, hw.rows.data(), hw.rows.size() * 4);
+            return true;
+        };
     h.slot_commit_deferred = [&](const int32_t* keep, int n, int64_t tag, std::string&) {
         std::string k;
         for (int s = 0; s < n; ++s) k += (s ? "," : "") + std::to_string(keep[s]);

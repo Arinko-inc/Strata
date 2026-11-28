@@ -241,6 +241,89 @@ struct Probe {
         r.ok = true;
         return r;
     }
+    // --pipe P (Arinko-inc, STRATA_RELAY_WIN_DEPTH): windows sent ahead of their replies, as the main process's groups.
+    // mode 0: run_mode(0)'s kStageSlotKeepAll windows (the same ones, in the same order), up to P sent before the
+    //         oldest reply is read - the rows must be run_mode(0)'s
+    // mode 1: one slot a window (2 rows), no flag + its SlotCommit, one by one, slot 0..3 per round (the reference)
+    // mode 2: mode 1's windows as kStageSlotDeferred, every slot's window out at once (4 deep): the oldest reply read,
+    //         its commit, that slot's next window sent - the rows must be mode 1's (the slots do not see each other)
+    // `ms` is the wall per window over the whole run (not one window's latency).
+    RunResult run_pipe(int mode, bool mixed, int K, int P) {
+        RunResult r;
+        std::string& err = r.err;
+        if (!setup(err)) return r;
+        int64_t at[kSlots] = {};
+        const auto t0 = Clock::now();
+        if (mode == 0) {
+            r.win.assign((size_t) (2 * K), 0);
+            std::vector<Win> ws((size_t) (2 * K));
+            std::vector<int64_t> tags((size_t) (2 * K), 0);
+            int sent = 0, got = 0;
+            while (got < 2 * K) {
+                while (sent < 2 * K && sent - got < P) {
+                    const int gi = sent % 2;
+                    ws[(size_t) sent] = window(gi, at);
+                    for (int s = 2 * gi; s < 2 * gi + 2; ++s) at[s] += 2;
+                    Win& w = ws[(size_t) sent];
+                    tags[(size_t) sent] = ++tag;
+                    if (!link.slot_run_send(w.S, w.slots, w.tok, w.pos, kStageSlotKeepAll, tag, w.in.data(), w.in.size(),
+                                            err))
+                        return r;
+                    ++sent;
+                }
+                Win& w = ws[(size_t) got];
+                if (!link.slot_run_recv(tags[(size_t) got], w.S, w.out.data(), w.out.size(), err)) return r;
+                r.win[(size_t) got] = fnv(w.out.data(), w.out.size() * 4);
+                w = Win();
+                ++got;
+            }
+            r.ms = ms_since(t0) / (2 * K);
+        } else {
+            r.win.assign((size_t) (kSlots * K), 0);
+            auto slot_window = [&](int s) { return window(s / 2, at, s % 2 == 0 ? 2 : 0, s % 2 == 0 ? 0 : 2); };
+            auto commit = [&](int s, int round, int64_t wtag, bool deferred) {
+                int32_t keep[kSlots] = {};
+                keep[s] = keep_of(mixed, round, s);
+                at[s] += keep[s];
+                return link.slot_commit(keep, kSlots, wtag, err, deferred);
+            };
+            if (mode == 1) {
+                for (int j = 0; j < K; ++j)
+                    for (int s = 0; s < kSlots; ++s) {
+                        Win w = slot_window(s);
+                        if (!run(w, 0, err)) return r;
+                        r.win[(size_t) (kSlots * j + s)] = fnv(w.out.data(), w.out.size() * 4);
+                        if (!commit(s, j, tag, false)) return r;
+                    }
+            } else {
+                Win ws[kSlots];
+                int64_t tags[kSlots] = {};
+                auto send = [&](int s) {
+                    ws[s] = slot_window(s);
+                    tags[s] = ++tag;
+                    return link.slot_run_send(ws[s].S, ws[s].slots, ws[s].tok, ws[s].pos, kStageSlotDeferred, tag,
+                                              ws[s].in.data(), ws[s].in.size(), err);
+                };
+                for (int s = 0; s < kSlots; ++s)
+                    if (!send(s)) return r;
+                for (int j = 0; j < K; ++j)
+                    for (int s = 0; s < kSlots; ++s) {
+                        if (!link.slot_run_recv(tags[s], ws[s].S, ws[s].out.data(), ws[s].out.size(), err)) return r;
+                        r.win[(size_t) (kSlots * j + s)] = fnv(ws[s].out.data(), ws[s].out.size() * 4);
+                        if (!commit(s, j, tags[s], true)) return r;
+                        if (j + 1 < K && !send(s)) return r;
+                    }
+            }
+            r.ms = ms_since(t0) / (kSlots * K);
+        }
+        Win last = window(0, at);
+        if (!run(last, kStageSlotKeepAll, err)) return r;
+        for (uint64_t h : r.win) r.all = fnv(&h, sizeof h, r.all);
+        const uint64_t lh = fnv(last.out.data(), last.out.size() * 4);
+        r.all = fnv(&lh, sizeof lh, r.all);
+        r.ok = true;
+        return r;
+    }
 };
 
 std::string hx(uint64_t v) {
@@ -267,6 +350,7 @@ int main(int argc, char** argv) {
     int64_t L0 = 192;
     unsigned seed = 11;
     bool no_deferred = false;
+    int pipe = 0;   // --pipe P: the pipelined runs too (P windows sent ahead; 0: none, as before)
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* {
@@ -278,6 +362,7 @@ int main(int argc, char** argv) {
         else if (a == "--seed") seed = (unsigned) std::atoi(next());
         else if (a == "--vision") pr.vision = true;
         else if (a == "--no-deferred") no_deferred = true;
+        else if (a == "--pipe") pipe = std::max(0, std::min(64, std::atoi(next())));
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
     if (K < 2 || K > 512 || L0 < 16 || L0 > 1500) { std::fprintf(stderr, "--windows 2..512, --l0 16..1500\n"); return 2; }
@@ -310,7 +395,7 @@ int main(int argc, char** argv) {
     for (auto& t : pr.ptok) t = td(rng);
     pr.prow.resize((size_t) (Lmax * pr.D));
     for (float& v : pr.prow) v = nd(rng);
-    pr.cells = std::max(2 * K + 4, 16);   // (the layouts' part walks 9 cells of a slot)
+    pr.cells = std::max(2 * K + 6, 16);   // (the layouts' part walks 9 cells of a slot)
     pr.wrow.resize((size_t) kSlots * (size_t) pr.cells * (size_t) pr.D);
     for (float& v : pr.wrow) v = nd(rng);
     pr.wtok.resize((size_t) kSlots * (size_t) pr.cells);
@@ -380,6 +465,27 @@ int main(int argc, char** argv) {
     verdict(ka.ok && same(ka, ka2).empty(), "ka twice: the same rows (the worker is deterministic) " + same(ka, ka2));
     verdict(c0a.ok && same(ka, c0a).empty(), "c0-all == ka " + same(ka, c0a));
     verdict(c0m.ok && !same(c0a, c0m).empty(), "c0-mix differs from c0-all (the keeps reach the state)");
+    auto runp = [&](const char* name, int mode, bool mixed) {
+        Probe::RunResult r = pr.run_pipe(mode, mixed, K, pipe);
+        show(name, r);
+        if (!r.ok) {
+            std::string ce;
+            if (!pr.connect(ce)) std::printf("  (connecting again: %s)\n", ce.c_str());
+        }
+        return r;
+    };
+    Probe::RunResult c1a, c1m;
+    if (pipe > 0) {
+        std::printf("stage_probe_dfr: --pipe %d (ms: the wall per window over a run)\n", pipe);
+        const Probe::RunResult kap = runp("ka-pipe", 0, false);
+        const Probe::RunResult kap2 = runp("ka-pipe", 0, false);
+        verdict(kap.ok && same(ka, kap).empty(),
+                "ka-pipe == ka (the windows sent ahead of their replies: the same rows, in order) " + same(ka, kap));
+        verdict(kap2.ok && same(ka, kap2).empty(), "ka-pipe again == ka " + same(ka, kap2));
+        c1a = runp("c1-all", 1, false);
+        c1m = runp("c1-mix", 1, true);
+        verdict(c1a.ok && c1m.ok && !same(c1a, c1m).empty(), "c1-mix differs from c1-all (one slot a window)");
+    }
     if (no_deferred || !has) {
         if (!no_deferred) {
             Probe::Win w = pr.window(0, std::vector<int64_t>(kSlots, 0).data());
@@ -400,6 +506,17 @@ int main(int argc, char** argv) {
     verdict(dfm2.ok && same(dfm, dfm2).empty(), "df-mix twice: the same rows " + same(dfm, dfm2));
     verdict(c0a2.ok && same(c0a, c0a2).empty(), "c0-all after the deferred runs: the same rows " + same(c0a, c0a2));
 
+    if (pipe > 0) {
+        const Probe::RunResult dpa = runp("df-pipe", 2, false);
+        const Probe::RunResult dpm = runp("df-pipe", 2, true);
+        const Probe::RunResult dpm2 = runp("df-pipe", 2, true);
+        verdict(dpa.ok && same(c1a, dpa).empty(),
+                "df-pipe (4 deferred windows out at once, every row kept) == c1-all " + same(c1a, dpa));
+        verdict(dpm.ok && same(c1m, dpm).empty(), "df-pipe (mixed keeps) == c1-mix " + same(c1m, dpm));
+        verdict(dpm2.ok && same(c1m, dpm2).empty(), "df-pipe (mixed keeps) again == c1-mix " + same(c1m, dpm2));
+        const Probe::RunResult kap3 = runp("ka-pipe", 0, false);
+        verdict(kap3.ok && same(ka, kap3).empty(), "ka-pipe after the deferred runs == ka " + same(ka, kap3));
+    }
     // the refusals
     {
         std::string e;
