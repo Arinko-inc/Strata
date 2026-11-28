@@ -274,6 +274,7 @@ struct Probe {
                 Win& w = ws[(size_t) got];
                 if (!link.slot_run_recv(tags[(size_t) got], w.S, w.out.data(), w.out.size(), err)) return r;
                 r.win[(size_t) got] = fnv(w.out.data(), w.out.size() * 4);
+                if (K <= 64) r.rows.insert(r.rows.end(), w.out.begin(), w.out.begin() + (size_t) (w.S * D));
                 w = Win();
                 ++got;
             }
@@ -293,6 +294,7 @@ struct Probe {
                         Win w = slot_window(s);
                         if (!run(w, 0, err)) return r;
                         r.win[(size_t) (kSlots * j + s)] = fnv(w.out.data(), w.out.size() * 4);
+                        if (K <= 64) r.rows.insert(r.rows.end(), w.out.begin(), w.out.begin() + (size_t) (w.S * D));
                         if (!commit(s, j, tag, false)) return r;
                     }
             } else {
@@ -310,6 +312,8 @@ struct Probe {
                     for (int s = 0; s < kSlots; ++s) {
                         if (!link.slot_run_recv(tags[s], ws[s].S, ws[s].out.data(), ws[s].out.size(), err)) return r;
                         r.win[(size_t) (kSlots * j + s)] = fnv(ws[s].out.data(), ws[s].out.size() * 4);
+                        if (K <= 64)
+                            r.rows.insert(r.rows.end(), ws[s].out.begin(), ws[s].out.begin() + (size_t) (ws[s].S * D));
                         if (!commit(s, j, tags[s], true)) return r;
                         if (j + 1 < K && !send(s)) return r;
                     }
@@ -351,6 +355,7 @@ int main(int argc, char** argv) {
     unsigned seed = 11;
     bool no_deferred = false;
     int pipe = 0;   // --pipe P: the pipelined runs too (P windows sent ahead; 0: none, as before)
+    int pipe_reps = 0;   // --pipe-reps R: after the references, only the pipelined runs, R times each, then the end
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* {
@@ -362,6 +367,7 @@ int main(int argc, char** argv) {
         else if (a == "--seed") seed = (unsigned) std::atoi(next());
         else if (a == "--vision") pr.vision = true;
         else if (a == "--no-deferred") no_deferred = true;
+        else if (a == "--pipe-reps") pipe_reps = std::max(0, std::atoi(next()));
         else if (a == "--pipe") pipe = std::max(0, std::min(64, std::atoi(next())));
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
@@ -485,6 +491,19 @@ int main(int argc, char** argv) {
         c1a = runp("c1-all", 1, false);
         c1m = runp("c1-mix", 1, true);
         verdict(c1a.ok && c1m.ok && !same(c1a, c1m).empty(), "c1-mix differs from c1-all (one slot a window)");
+    }
+    if (pipe > 0 && pipe_reps > 0) {
+        for (int i = 0; i < pipe_reps; ++i) {
+            const Probe::RunResult k = runp("ka-pipe", 0, false);
+            verdict(k.ok && same(ka, k).empty(), "ka-pipe == ka " + same(ka, k));
+            if (!has || no_deferred) continue;
+            const Probe::RunResult a = runp("df-pipe", 2, false);
+            verdict(a.ok && same(c1a, a).empty(), "df-pipe (every row kept) == c1-all " + same(c1a, a));
+            const Probe::RunResult m = runp("df-pipe", 2, true);
+            verdict(m.ok && same(c1m, m).empty(), "df-pipe (mixed keeps) == c1-mix " + same(c1m, m));
+        }
+        std::printf("stage_probe_dfr: %s\n", g_bad == 0 ? "all passed (the pipelined runs)" : "FAILED");
+        return g_bad == 0 ? 0 : 1;
     }
     if (no_deferred || !has) {
         if (!no_deferred) {

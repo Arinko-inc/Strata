@@ -2,6 +2,8 @@
 # rd-run.sh TAG EXE [ENV=VAL ...]: llmsv04 (RX 7800 XT) alone - a relay worker (~/b/svc-7800-base.sh's arguments and
 # flags, on 127.0.0.1:7851), its next worker a stage_sink_dfr (127.0.0.1:7852; SINK_ARGS, e.g. "--delay-ms 12 --depth 4"),
 # its main process a stage_probe_dfr (DFR_ARGS, e.g. "--windows 64 --pipe 4").  STRATA_RELAY_WIN_DEPTH's check.
+# Layers [LB, LE) = [14, 23) by default (the parent's 4-stage runs' relay A: all in VRAM; the base script's [18, 30)
+# does not fit 16 GiB whole and its windows time out).
 # ENV=VAL: the worker's extra environment; NAME= (empty) unsets one of the base script's.
 # Only while ~/b/gpu-window is there (the parent's mark).  The token stays in the base script (a 0700 copy is made
 # in $L and removed at the end; nothing here prints it).
@@ -21,7 +23,8 @@ umask 077
     case "$kv" in *=) echo "unset ${kv%=}";; *) echo "export $kv";; esac
   done
   sed -n '/^exec /,$p' $B | sed -e "s#^exec [^ ]*#exec $exe#" -e 's/--stage-worker [0-9]*/--stage-worker 7851/' \
-    -e 's/--stage-next [^ ]*/--stage-next 127.0.0.1:7852/' -e 's/--stage-bind [^ ]*/--stage-bind 127.0.0.1/'
+    -e 's/--stage-next [^ ]*/--stage-next 127.0.0.1:7852/' -e 's/--stage-bind [^ ]*/--stage-bind 127.0.0.1/' \
+    -e "s/--stage-begin [0-9]* --stage-end [0-9]*/--stage-begin ${LB:-14} --stage-end ${LE:-23}/"
 } > $S
 chmod 700 $S
 vram() { for f in /sys/class/drm/card*/device/mem_info_vram_used; do [ -r $f ] && echo -n "$(( $(cat $f) / 1048576 ))/$(( $(cat ${f%_used}_total) / 1048576 )) MiB "; done; }

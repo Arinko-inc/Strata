@@ -102,14 +102,16 @@ int main(int argc, char** argv) {
     h.ckpt_restore = [](int64_t, int64_t, const std::vector<int64_t>&, std::string&) { return true; };
     h.disconnected = [] {};
     h.slot_run = [&](int S, const int32_t* slots, const int32_t*, const int64_t* pos, int64_t flags, std::string&) {
-        std::memcpy(run_out.data(), run_in.data(), (size_t) S * (size_t) HBF * 4);
+        // (a late window's rows are held below and go out on the reply thread: run_out may still be a reply's)
+        const bool late_w = delay_ms > 0 && (flags & (kStageSlotKeepAll | kStageSlotDeferred)) != 0;
+        if (!late_w) std::memcpy(run_out.data(), run_in.data(), (size_t) S * (size_t) HBF * 4);
         std::string sl, ps;
         for (int t = 0; t < S; ++t) {
             sl += (t ? "," : "") + std::to_string(slots[t]);
             ps += (t ? "," : "") + std::to_string((long long) pos[t]);
         }
         int out = 0;
-        if (delay_ms > 0 && (flags & (kStageSlotKeepAll | kStageSlotDeferred)) != 0) {
+        if (late_w) {
             Held hw;
             hw.rows.assign(run_in.data(), run_in.data() + (size_t) S * (size_t) HBF);
             hw.due = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms);
