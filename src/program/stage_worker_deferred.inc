@@ -266,7 +266,7 @@ if (wk_dfr_on) {
             lw.own_ms = std::chrono::duration<double, std::milli>(lw.back - t0).count();
             lw.early = late_early;
             std::lock_guard<std::mutex> lk(wk_late_mu);
-            wk_late_q.push_back(std::move(lw));
+            wk_late_push(std::move(lw));
         }
         ++wk_dfr_windows;
         wk_dfr_rows += S;

@@ -52,6 +52,11 @@ inline constexpr int32_t kStageSlotMax = 64;
 /// with two, a relay waited for each reply - its next worker's round trip and the send back - and that set the pace
 /// of a long prompt, about 900 ms a 2048-token chunk against 520-740 ms of work on any one card).
 inline constexpr int kStagePfOutMax = 4;
+/// The most extra reply buffers of a relay's late batch windows (StageBuffers::slot_out, Arinko-inc
+/// STRATA_RELAY_WIN_DEPTH).  With none, one late window's reply is out (it waits on the next worker, then goes back)
+/// while the relay runs the next window - two windows deep; each extra buffer lets one more window be out at the next
+/// worker before the serving thread waits for the oldest reply (the depth is 2 + the extra buffers, up to 8).
+inline constexpr int kStageSlotOutMax = 6;
 /// SlotRun's flags (header b), bit 0: keep every row - the worker commits the window right behind it and no SlotCommit
 /// follows for it.  Every other bit must be 0 (a side that sends a later bit checks the peer's hello first).
 inline constexpr int64_t kStageSlotKeepAll = 1;
@@ -502,6 +507,9 @@ struct StageBuffers {
     float* run_in = nullptr;    ///< max_t * handoff_floats (device-visible: the verifier reads it)
     float* run_out = nullptr;
     size_t run_floats = 0;      ///< capacity of each, floats
+    /// run_floats each, optional (set in order): a relay's late windows' replies are read from the next worker into
+    /// run_out and these in turn, so that as many replies as 1 + the ones set are out at once.  None: run_out alone
+    float* slot_out[kStageSlotOutMax] = {};
     float* pf_in[2] = {};       ///< chunk * D each: the receiving thread fills one while the other is read
     /// chunk * D each: the chunks' replies go out from these while the next chunk's rows are written into another.
     /// pf_out[0] and pf_out[1] are required; more (up to kStagePfOutMax, set in order) let more replies be out at

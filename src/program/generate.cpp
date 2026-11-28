@@ -13932,6 +13932,27 @@ int main(int argc, char** argv) {
                 };
                 std::mutex wk_late_mu;
                 std::deque<WkLate> wk_late_q;
+                // Arinko-inc: STRATA_RELAY_WIN_DEPTH=3..8 (unset or 2: as before) - how many late windows a relay has
+                // out at once: the ones at its next worker (their replies not back yet) plus the one it runs.  With 2
+                // each late window waits for the reply before it (the next worker's rows read and sent back); with K,
+                // for the reply K-1 windows before it (serve_stage: StageBuffers::slot_out, K-2 more reply buffers)
+                const int wk_win_depth = [&] {
+                    const char* v = std::getenv("STRATA_RELAY_WIN_DEPTH");
+                    if (!stage_relay || !wk_overlap || v == nullptr || v[0] == '\0') return 2;
+                    return std::max(2, std::min(2 + strata::net::kStageSlotOutMax, std::atoi(v)));
+                }();
+                std::vector<std::vector<float>> wk_slot_out;   // the K-2 more reply buffers
+                // (its own count, on the timing line's 64 windows: the windows out at the next worker as one is queued)
+                int64_t wk_late_out_sum = 0, wk_late_out_n = 0;
+                int wk_late_out_max = 0;
+                auto wk_late_push = [&](WkLate&& w) {   // (the caller holds wk_late_mu)
+                    wk_late_q.push_back(std::move(w));
+                    if (wk_win_depth > 2) {
+                        wk_late_out_sum += (int64_t) wk_late_q.size();
+                        ++wk_late_out_n;
+                        wk_late_out_max = std::max(wk_late_out_max, (int) wk_late_q.size());
+                    }
+                };
                 // STRATA_REMOTE_TIMING=1: the deferred windows' own line every 64 (on the replying thread)
                 double wk_late_own_ms = 0, wk_late_next_ms = 0, wk_late_wait_ms = 0;
                 int64_t wk_late_n = 0, wk_late_rows = 0, wk_late_early = 0, wk_late_total = 0;
@@ -14237,7 +14258,7 @@ int main(int argc, char** argv) {
                                              (long long) tag, w.err.c_str());
                             w.early = late_early;
                             std::lock_guard<std::mutex> lk(wk_late_mu);
-                            wk_late_q.push_back(std::move(w));
+                            wk_late_push(std::move(w));
                             return true;
                         }
                         if (keep_all) {
@@ -14329,6 +14350,18 @@ int main(int argc, char** argv) {
                                                      wk_late_own_ms / 64, wk_late_next_ms / 64,
                                                      (double) wk_late_rows / 64, (long long) wk_late_total,
                                                      wk_late_wait_ms / 64, (long long) wk_late_early);
+                                        if (wk_win_depth > 2) {
+                                            std::fprintf(stderr, "strata stage worker: STRATA_RELAY_WIN_DEPTH=%d: %.2f "
+                                                                 "windows out at the next worker as each went on (the "
+                                                                 "most %d, of %lld windows; the wait above is from a "
+                                                                 "window's run to its reply's read, not the serving "
+                                                                 "thread's)\n", wk_win_depth,
+                                                         wk_late_out_n > 0 ? (double) wk_late_out_sum /
+                                                                                 (double) wk_late_out_n : 0.0,
+                                                         wk_late_out_max, (long long) wk_late_out_n);
+                                            wk_late_out_sum = wk_late_out_n = 0;
+                                            wk_late_out_max = 0;
+                                        }
                                         wk_late_own_ms = wk_late_next_ms = wk_late_wait_ms = 0;
                                         wk_late_rows = wk_late_early = 0;
                                     }
@@ -14485,6 +14518,15 @@ int main(int argc, char** argv) {
                 bufs.run_in = wk_in;
                 bufs.run_out = wk_out;
                 bufs.run_floats = (size_t) strata::kernels::kVerifyMaxT * (size_t) HBF;
+                // (STRATA_RELAY_WIN_DEPTH: the late windows' replies only pass through these - the next worker's rows
+                // read from the link and sent back - so plain memory)
+                if (wk_win_depth > 2 && hs.slot_run_reply != nullptr) {
+                    wk_slot_out.assign((size_t) (wk_win_depth - 2), std::vector<float>(bufs.run_floats, 0.0f));
+                    for (int b = 0; b < wk_win_depth - 2; ++b) bufs.slot_out[b] = wk_slot_out[(size_t) b].data();
+                    std::fprintf(stderr, "strata serve: stage worker: STRATA_RELAY_WIN_DEPTH=%d: up to %d late batch "
+                                         "windows out at the next worker at once (%d reply buffers)\n", wk_win_depth,
+                                 wk_win_depth - 1, wk_win_depth - 1);
+                }
                 bufs.pf_in[0] = pf_in[0];
                 bufs.pf_in[1] = pf_in[1];
                 for (int b = 0; b < n_pf_out; ++b) bufs.pf_out[b] = pf_out[b];

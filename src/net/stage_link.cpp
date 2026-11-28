@@ -1953,12 +1953,26 @@ int serve_stage(const std::string& bind_addr, int port, const std::string& token
         std::vector<unsigned char> run_tx, pf_tx;
         // a late window's reply (protocol 8 stage 2, a relay): its rows in the link's format, on its reply thread
         std::vector<unsigned char> sr_tx;
-        double reply_encode_ms = 0;
         // a late window's reply (protocol 8 stage 2) goes out on its own thread while the next message is read;
-        // every later send waits for it (the replies keep their order)
-        std::future<bool> reply_out;
-        bool reply_is_slot = false;   // reply_out is a late window's
-        std::string reply_err;
+        // every later send waits for it (the replies keep their order).  The late windows' replies going out, oldest
+        // first: each thread first waits for the one before it (one reads the next worker's link and sends at a time,
+        // in the windows' order).  A window's rows are in slot_bufs[its buffer] until its reply is out, so a late
+        // window waits for the reply n_slot_out windows before it.  One buffer (run_out alone, as before): each late
+        // window waits for the reply before it; a relay's more (StageBuffers::slot_out, STRATA_RELAY_WIN_DEPTH) let
+        // that many windows be out at the next worker at once
+        struct SlotReply {
+            std::shared_future<bool> done;
+            std::shared_ptr<std::string> err;
+            std::shared_ptr<double> encode_ms;
+        };
+        std::deque<SlotReply> slot_replies;
+        float* slot_bufs[1 + kStageSlotOutMax] = {buf.run_out};
+        int n_slot_out = 1;
+        while (n_slot_out < 1 + kStageSlotOutMax && buf.slot_out[n_slot_out - 1] != nullptr) {
+            slot_bufs[n_slot_out] = buf.slot_out[n_slot_out - 1];
+            ++n_slot_out;
+        }
+        int slot_buf = 0;
         // the prompt chunks' replies going out, oldest first: each on its own thread, which first waits for the one
         // before it (so they go out in chunk order, one at a time, and a relay reads its next worker's replies in that
         // order too), while the serving thread reads the next chunks.  A chunk's rows are in pf_out[its buffer] until
@@ -1993,7 +2007,16 @@ int serve_stage(const std::string& bind_addr, int port, const std::string& token
                 if (!pf_retire()) return false;
             return true;
         };
-        // every reply going out is out: the prompt chunks' (in order), then a late window's
+        // the oldest late window's reply is out (false: it failed; err has why, as pf_retire's)
+        auto slot_retire = [&]() -> bool {
+            SlotReply r = std::move(slot_replies.front());
+            slot_replies.pop_front();
+            const bool ok = r.done.get();
+            stats.ms_encode += *r.encode_ms;
+            if (!ok && !r.err->empty()) err = *r.err;
+            return ok;
+        };
+        // every reply going out is out: the prompt chunks' (in order), then the late windows'
         auto replies_out = [&]() -> bool {
             bool ok = true;
             std::string first;
@@ -2002,21 +2025,19 @@ int serve_stage(const std::string& bind_addr, int port, const std::string& token
                     ok = false;
                     first = err;   // (the first failure's cause: pf_retire leaves err alone for the ones after it)
                 }
-            if (reply_out.valid()) {
-                const bool sent = reply_out.get();
-                stats.ms_encode += reply_encode_ms;
-                reply_encode_ms = 0;
-                if (!sent && ok) {
+            while (!slot_replies.empty())
+                if (!slot_retire() && ok) {
                     ok = false;
-                    first = reply_err;
+                    first = err;
                 }
-            }
             if (!ok) err = first;
             return ok;
         };
         // a reply still going out (the idle clock waits for it)
         auto reply_going = [&]() -> bool {
-            if (reply_out.valid() && reply_out.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return true;
+            if (!slot_replies.empty() &&
+                slot_replies.back().done.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                return true;
             return !pf_replies.empty() &&
                    pf_replies.back().done.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
         };
@@ -2189,7 +2210,7 @@ int serve_stage(const std::string& bind_addr, int port, const std::string& token
             // decides for itself: a late one lets it run on; L1: so does a deferred window's SlotCommit, whose window's
             // reply is out - the main process decided from it)
             const bool deferred_commit = type == StageMsg::SlotCommit && in.h.b == kStageCommitDeferred;
-            if (reply_is_slot && reply_out.valid() && type != StageMsg::SlotRun && !deferred_commit && !replies_out()) {
+            if (!slot_replies.empty() && type != StageMsg::SlotRun && !deferred_commit && !replies_out()) {
                 release();
                 break;
             }
@@ -2478,18 +2499,31 @@ int serve_stage(const std::string& bind_addr, int port, const std::string& token
                         break;
                     }
                     const double work_ms = ms_since(t0);
-                    // the reply before this one is out: one reply thread at a time, so the replies keep the windows'
-                    // order and buf.run_out has one writer
-                    if (!replies_out()) { keep = false; break; }
+                    // the reply n_slot_out windows before this one is out (its buffer is this window's; with one
+                    // buffer: the reply before this one).  The reply threads run one at a time, each after the one
+                    // before it, so the replies keep the windows' order and a buffer has one writer
+                    bool replies_ok = true;
+                    while (replies_ok && (int) slot_replies.size() >= n_slot_out) replies_ok = slot_retire();
+                    if (!replies_ok) { keep = false; break; }   // (a reply failed: the link is lost)
                     StageHeader r;
                     r.type = (uint32_t) StageMsg::SlotRunOk;
                     r.c = in.h.c;   // the window's tag, as it came
                     r.bytes = stage_rows_bytes(rows_fmt, (size_t) S, (size_t) buf.handoff_floats);
-                    reply_err.clear();
-                    reply_is_slot = true;
-                    reply_out = std::async(std::launch::async, [fd, r, S, t0, fmt = rows_fmt, out = buf.run_out,
-                                                                hf = (size_t) buf.handoff_floats, &sr_tx,
-                                                                &reply_encode_ms, &h, &reply_err]() mutable {
+                    SlotReply sr;
+                    sr.err = std::make_shared<std::string>();
+                    sr.encode_ms = std::make_shared<double>(0.0);
+                    std::shared_future<bool> prev;
+                    if (!slot_replies.empty()) prev = slot_replies.back().done;
+                    sr.done = std::async(std::launch::async, [fd, r, S, t0, fmt = rows_fmt, out = slot_bufs[slot_buf],
+                                                              hf = (size_t) buf.handoff_floats, &sr_tx, &h, prev,
+                                                              perr = sr.err, penc = sr.encode_ms]() mutable {
+                        // (as a prompt chunk's reply: after the one before it; that one failed - the link is lost,
+                        // the connection ends - and this one does not go out either, with no error of its own)
+                        const bool prev_ok = !prev.valid() || prev.get();
+                        prev = std::shared_future<bool>();
+                        if (!prev_ok) return false;
+                        std::string& reply_err = *perr;
+                        double& reply_encode_ms = *penc;
                         std::string e;
                         if (!h.slot_run_reply(S, out, e)) {
                             if (e.empty()) e = "the batch window failed";
@@ -2502,7 +2536,9 @@ int serve_stage(const std::string& bind_addr, int port, const std::string& token
                         r.a = (int64_t) (ms_since(t0) * 1000.0);
                         return send_msg(fd, r, nullptr, 0, nullptr, 0, reply_err) &&
                                send_rows(fd, fmt, out, (size_t) S, hf, sr_tx, reply_encode_ms, reply_err);
-                    });
+                    }).share();
+                    slot_replies.push_back(std::move(sr));
+                    slot_buf = (slot_buf + 1) % n_slot_out;
                     stats.bytes_out += sizeof r + r.bytes;
                     ++stats.slot_runs;
                     stats.ms_slot_run += work_ms;

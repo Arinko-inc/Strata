@@ -1381,6 +1381,152 @@ int main() {
               "17. ... and the wrong form (B's reply read on the serving thread) breaks the relay's next link");
         std::printf("    (the wrong form: A: %s)\n", ea.c_str());
     }
+    // ---- 18. a relay's late windows, more than two deep (Arinko-inc, StageBuffers::slot_out): main -> relay -> end.
+    // The first window's reply thread is held before its read; `extra` more reply buffers let 2 + extra windows run on
+    // the relay meanwhile (1 + extra replies out, one more window run and waiting for the oldest reply's buffer).  The
+    // replies come back in the windows' order with each window's own rows (the end's rule depends on the slot and the
+    // window's values, so a buffer taken too early shows).
+    auto depth_case = [&](int extra, int& ran_held, bool& in_order) -> bool {
+        float e_in[kMaxT * kHbf] = {}, e_out[kMaxT * kHbf] = {};
+        StageBuffers ebuf = buf;
+        ebuf.run_in = e_in;
+        ebuf.run_out = e_out;
+        StageHandlers he;
+        he.hello = [](const StageHello&, StageHello& m, std::string&) {
+            m = hello_of();
+            m.batch_slots = 3;
+            m.batch_flags = kStageBatchKeepAll;
+            return true;
+        };
+        he.run = [](int, const int32_t*, int64_t, std::string&) { return true; };
+        he.commit = [](int, std::string&) { return true; };
+        he.prefill = [](const int64_t*, int64_t, int64_t, int64_t, int64_t, const float*, float*, std::string&) {
+            return true;
+        };
+        he.reset = [](const std::vector<int64_t>&, std::string&) { return true; };
+        he.slot_run = [&](int S, const int32_t* slots, const int32_t*, const int64_t*, int64_t, std::string&) {
+            for (int t = 0; t < S; ++t)
+                for (int64_t j = 0; j < kHbf; ++j) e_out[t * kHbf + j] = slot_rule(e_in[t * kHbf + j], slots[t]);
+            return true;
+        };
+        he.slot_commit = [](const int32_t*, int, std::string&) { return true; };
+        he.slot_save = [](int, int64_t, std::string&) { return true; };
+        he.slot_load = [](int, int64_t, int64_t, std::string&) { return true; };
+        Worker end;
+        if (!end.start(he, ebuf)) return false;
+
+        float r_in[kMaxT * kHbf] = {}, r_out[kMaxT * kHbf] = {}, r_mine[kMaxT * kHbf] = {};
+        std::vector<std::vector<float>> more((size_t) extra, std::vector<float>((size_t) (kMaxT * kHbf), -7.0f));
+        StageBuffers rbuf = buf;
+        rbuf.run_in = r_in;
+        rbuf.run_out = r_out;
+        for (int b = 0; b < extra; ++b) rbuf.slot_out[b] = more[(size_t) b].data();
+        StageClient next;
+        std::mutex qmu;
+        std::deque<std::pair<int64_t, int>> q;   // {tag, S} of the windows sent on, oldest first
+        int64_t next_tag = 0;
+        std::atomic<int> runs{0};
+        Gate hold;
+        std::atomic<bool> held_once{false};
+        StageHandlers hr;
+        hr.hello = [&](const StageHello&, StageHello& m, std::string& e) {
+            m = hello_of();
+            m.batch_slots = 3;
+            m.batch_flags = kStageBatchKeepAll | kStageBatchOverlap;
+            if (next.connected()) return true;
+            StageHello nm = hello_of(), np;
+            nm.batch_slots = 3;
+            nm.batch_flags = kStageBatchKeepAll;
+            return next.connect(end.where, nm, np, e);
+        };
+        hr.run = [](int, const int32_t*, int64_t, std::string&) { return true; };
+        hr.commit = [](int, std::string&) { return true; };
+        hr.prefill = [](const int64_t*, int64_t, int64_t, int64_t, int64_t, const float*, float*, std::string&) {
+            return true;
+        };
+        hr.reset = [](const std::vector<int64_t>&, std::string&) { return true; };
+        hr.slot_run = [&](int S, const int32_t* slots, const int32_t* tokens, const int64_t* pos, int64_t flags,
+                          std::string& e) {
+            for (int64_t i = 0; i < S * kHbf; ++i) r_mine[i] = r_in[i] + 1.0f;
+            const int64_t tag = ++next_tag;
+            if (!next.slot_run_send(S, slots, tokens, pos, flags, tag, r_mine, (size_t) (S * kHbf), e)) return false;
+            {
+                std::lock_guard<std::mutex> lk(qmu);
+                q.emplace_back(tag, S);
+            }
+            ++runs;
+            return true;
+        };
+        hr.slot_run_reply = [&](int S, float* rows_out, std::string& e) {
+            if (!held_once.exchange(true)) hold.wait();   // (the first window only)
+            std::pair<int64_t, int> w;
+            {
+                std::lock_guard<std::mutex> lk(qmu);
+                if (q.empty() || q.front().second != S) { e = "the relay's queue is out of step"; return false; }
+                w = q.front();
+                q.pop_front();
+            }
+            return next.slot_run_recv(w.first, S, rows_out, (size_t) (S * kHbf), e);
+        };
+        hr.slot_commit = [](const int32_t*, int, std::string&) { return true; };
+        hr.slot_save = [](int, int64_t, std::string&) { return true; };
+        hr.slot_load = [](int, int64_t, int64_t, std::string&) { return true; };
+        hr.disconnected = [&] { next.close(); };
+        Worker relay;
+        if (!relay.start(hr, rbuf)) { end.stop(); return false; }
+
+        StageClient mc;
+        StageHello mm = hello_of(), mp;
+        mm.batch_slots = 3;
+        mm.batch_flags = kStageBatchKeepAll;
+        std::string e;
+        bool ok = mc.connect(relay.where, mm, mp, e);
+        hold.close();
+        // 7 windows of different sizes and values (S differs from one to the next: the queue check sees a skipped one)
+        std::vector<Win> ws;
+        for (int k = 0; k < 7; ++k) ws.push_back(make(1 + k % 2, 1000 * (k + 1), 1.0f + 10.0f * (float) k));
+        for (int k = 0; ok && k < 7; ++k) ok = send(mc, ws[(size_t) k], kStageSlotKeepAll, 21 + k);
+        // the relay runs as many windows as its depth lets it, then waits (the first reply is held)
+        int last = -1, same = 0;
+        for (int i = 0; i < 300 && same < 15; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            const int now = runs.load();
+            same = now == last ? same + 1 : 0;
+            last = now;
+        }
+        ran_held = runs.load();
+        hold.open();
+        in_order = ok;
+        for (int k = 0; k < 7; ++k) {
+            Win& w = ws[(size_t) k];
+            std::string re;
+            bool good = recv(mc, w, 21 + k, re);
+            for (int t = 0; good && t < w.S; ++t)
+                for (int64_t j = 0; j < kHbf; ++j)
+                    if (w.out[(size_t) (t * kHbf + j)] !=
+                        slot_rule(w.in[(size_t) (t * kHbf + j)] + 1.0f, w.sl[(size_t) t]))
+                        good = false;
+            if (!good) {
+                std::printf("    (window %d: %s)\n", k, re.empty() ? "wrong rows" : re.c_str());
+                in_order = false;
+            }
+        }
+        const bool up = next.connected() && mc.connected();
+        mc.close();
+        relay.stop();
+        end.stop();
+        return ok && up;
+    };
+    for (const int extra : {0, 1, 2, 6}) {
+        int ran_held = 0;
+        bool in_order = false;
+        const bool ran = depth_case(extra, ran_held, in_order);
+        const std::string name = "18. a relay with " + std::to_string(extra) + " more reply buffers: " +
+                                 std::to_string(std::min(7, 2 + extra)) + " windows run while the first reply is held, 7 replies in "
+                                 "order with their rows";
+        check(ran && in_order && ran_held == std::min(7, 2 + extra), name.c_str());
+        if (ran_held != std::min(7, 2 + extra)) std::printf("    (%d windows ran while the first reply was held)\n", ran_held);
+    }
         lw.stop();
     }
 
