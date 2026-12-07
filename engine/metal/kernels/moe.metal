@@ -563,7 +563,7 @@ static inline void dn_body16(device const uchar* d0, device const half* h16, dev
             half xs[UNIT];
             float xsum[2];
             X16<F>::load(h16 + (c + t) * int(a.n_ff), nullptr, u, xs, xsum);
-            for (int r = 0; r < NR; ++r) ac[r][t] += unit_combine16_f32<UNIT>(q[r], sc[r], xs, xsum);
+            for (int r = 0; r < NR; ++r) ac[r][t] += unit_combine16<UNIT>(q[r], sc[r], xs, xsum);
         }
     }
     for (int r = 0; r < NR; ++r)
@@ -600,17 +600,76 @@ kernel void moe_down16(device const uchar* W [[buffer(0)]], device const half* h
         else dn_body16<F, LPR, NR, 1>(d0, h16, ye, plan, c + k, row0, li, a, tab);
     }
 }
+// moe_down16f: weights decoded to half (half register footprint), SwiGLU h read directly in fp32 (no half overflow)
+template <int F, int LPR, int NR, int NE>
+static inline void dn_body16f(device const uchar* d0, device const float* h, device float* ye, device const int* plan,
+                              int c, int row0, int li, constant MoeArgs& a, threadgroup const uint* tab) {
+    constexpr int UNIT = fmt<F>::UNIT;
+    float ac[NR][NE];
+    for (int r = 0; r < NR; ++r)
+        for (int t = 0; t < NE; ++t) ac[r][t] = 0.0f;
+    const int U = int(a.n_ff) / UNIT;
+    for (int u = li; u < U; u += LPR) {
+        half q[NR][UNIT];
+        float4 sc[NR];
+        for (int r = 0; r < NR; ++r) Dec16<F>::run(d0 + r * a.d_row, u, q[r], sc[r], tab);
+        for (int t = 0; t < NE; ++t) {
+            float xs[UNIT], xsum[2];
+            X16F<F>::load(h + (c + t) * int(a.n_ff), u, xs, xsum);
+            for (int r = 0; r < NR; ++r) ac[r][t] += unit_combine16_f32<UNIT>(q[r], sc[r], xs, xsum);
+        }
+    }
+    for (int r = 0; r < NR; ++r)
+        for (int t = 0; t < NE; ++t) {
+            const float v = lane_sum<LPR>(ac[r][t]);
+            if (li == 0) ye[(c + t) * int(a.n_embd) + row0 + r] = as_type<float>(plan[P_EW + c + t]) * v;
+        }
+}
+
+template <int F, int LPR, int NR, int SG>
+kernel void moe_down16f(device const uchar* W [[buffer(0)]], device const float* h [[buffer(1)]],
+                        device float* ye [[buffer(2)]], device const int* plan [[buffer(3)]],
+                        constant MoeArgs& a [[buffer(4)]],
+                        uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                        ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int RG = 32 / LPR;
+    threadgroup uint tab[fmt<F>::TAB];
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int g = int(tg.y);
+    if (g >= plan[P_NG]) return;
+    const int li = lane % LPR;
+    const int row0 = ((int(tg.x) * SG + sg) * RG + lane / LPR) * NR;
+    const ulong ex = (ulong)plan[P_GEXP + g];
+    const int c = plan[P_GSTART + g], ne = plan[P_GSTART + g + 1] - c;
+    device const uchar* d0 = W + a.down_off + ex * a.d_stride + (ulong)row0 * a.d_row;
+    for (int k = 0; k < ne; k += 4) {
+        const int m = min(4, ne - k);
+        if (m == 4) dn_body16f<F, LPR, NR, 4>(d0, h, ye, plan, c + k, row0, li, a, tab);
+        else if (m == 3) dn_body16f<F, LPR, NR, 3>(d0, h, ye, plan, c + k, row0, li, a, tab);
+        else if (m == 2) dn_body16f<F, LPR, NR, 2>(d0, h, ye, plan, c + k, row0, li, a, tab);
+        else dn_body16f<F, LPR, NR, 1>(d0, h, ye, plan, c + k, row0, li, a, tab);
+    }
+}
 #define GU16_(F, L, R, S) template [[host_name("moe_gu16_" #F "_" #L "_" #R "_" #S)]] kernel decltype(moe_gu16<F, L, R, S>) moe_gu16<F, L, R, S>;
 #define DN16_(F, L, R, S) template [[host_name("moe_down16_" #F "_" #L "_" #R "_" #S)]] kernel decltype(moe_down16<F, L, R, S>) moe_down16<F, L, R, S>;
+#define DN16F_(F, L, R, S) template [[host_name("moe_down16f_" #F "_" #L "_" #R "_" #S)]] kernel decltype(moe_down16f<F, L, R, S>) moe_down16f<F, L, R, S>;
 #define GU16(F, L, R, S) GU16_(F, L, R, S)   // F expanded to its number before the name is made
 #define DN16(F, L, R, S) DN16_(F, L, R, S)
+#define DN16F(F, L, R, S) DN16F_(F, L, R, S)
 #define GU16_SET(F) GU16(F, 32, 1, 4) GU16(F, 32, 2, 4) GU16(F, 32, 4, 4) GU16(F, 32, 2, 2) GU16(F, 32, 2, 8) \
                     GU16(F, 32, 1, 8) GU16(F, 16, 1, 4) GU16(F, 16, 2, 4) GU16(F, 8, 1, 4) GU16(F, 8, 2, 4) GU16(F, 8, 1, 2)
 #define DN16_SET(F) DN16(F, 8, 1, 4) DN16(F, 8, 2, 4) DN16(F, 8, 4, 4) DN16(F, 4, 1, 4) DN16(F, 4, 2, 4) \
                     DN16(F, 4, 4, 4) DN16(F, 8, 1, 8) DN16(F, 8, 2, 8) DN16(F, 16, 1, 4) DN16(F, 16, 2, 4) \
                     DN16(F, 32, 1, 4) DN16(F, 2, 2, 4)
+#define DN16F_SET(F) DN16F(F, 8, 1, 4) DN16F(F, 8, 2, 4) DN16F(F, 8, 4, 4) DN16F(F, 4, 1, 4) DN16F(F, 4, 2, 4) \
+                     DN16F(F, 4, 4, 4) DN16F(F, 8, 1, 8) DN16F(F, 8, 2, 8) DN16F(F, 16, 1, 4) DN16F(F, 16, 2, 4) \
+                     DN16F(F, 32, 1, 4) DN16F(F, 2, 2, 4)
 GU16_SET(T_Q2_0) GU16_SET(T_Q6_K) GU16_SET(T_Q8_0)
-DN16_SET(T_Q2_0R) DN16_SET(T_Q6_KR) DN16_SET(T_Q8_0)
+DN16_SET(T_Q2_0R)
+DN16F_SET(T_Q6_KR) DN16F_SET(T_Q8_0)
 #endif   // STRATA_METAL_F16
 // Gyro-Coder-L: the pair-trellis experts (TQP5 / TQP6 / TQP7), any of the three in a gate/up or down position
 GU_SET(T_TQP5) GU_SET(T_TQP6) GU_SET(T_TQP7)

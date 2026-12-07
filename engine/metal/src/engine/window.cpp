@@ -1199,9 +1199,8 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
     {
         // windows of several tokens: NR rows a lane share each x load (the window's cost is its x traffic).  The sums
         // run in the same order for any NR, so the answers do not change.  STRATA_METAL_GEMV_NR (1, 2): the tile.
-        static const int nr_env = [] { const char* e = std::getenv("STRATA_METAL_GEMV_NR"); return e ? std::atoi(e) : -1; }();
-        const int nr = nr_env >= 0 ? nr_env : ((!m5_layout() && f16_enc_) ? 2 : 1);
-        if (ntok > 1 && nr == 2 && n_out >= 2048) {
+        static const int nr_env = [] { const char* e = std::getenv("STRATA_METAL_GEMV_NR"); return e ? std::atoi(e) : 1; }();
+        if (ntok > 1 && nr_env == 2 && n_out >= 2048) {
             if (S == 8 && K == 2) { S = 4; K = 2; }
             if (S == 8 && K == 1) S = 4;
             if (K == 1 || (L == 32 && K == 2)) Rr = 2;
@@ -1209,8 +1208,8 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
     }
     const int k16 = f16_enc_ && x.n == n_in ? x16_kind(ty) : -1;
     {
-        // in-place Q8_0 simdgroup_half8x8 MMA for multi-token verify windows (T >= min, default 5 on M2 Max; STRATA_METAL_GEMM_Q8_MIN=0 disables)
-        static const int gm_min = [] { const char* e = std::getenv("STRATA_METAL_GEMM_Q8_MIN"); return e ? std::atoi(e) : 5; }();
+        // in-place Q8_0 simdgroup_half8x8 MMA for multi-token verify windows (opt-in via STRATA_METAL_GEMM_Q8_MIN=T, e.g. 5 on M2 Max)
+        static const int gm_min = [] { const char* e = std::getenv("STRATA_METAL_GEMM_Q8_MIN"); return e ? std::atoi(e) : 0; }();
         static const auto gm_valid = [](int rt, int sg, int ks) {
             static constexpr int kTbl[][3] = {{1,4,1},{2,4,1},{4,4,1},{1,8,1},{2,8,1},{2,8,2},{1,4,2},{1,4,4},{1,8,4},{1,8,8}};
             for (const auto& row : kTbl) if (row[0] == rt && row[1] == sg && row[2] == ks) return true;
@@ -1315,7 +1314,7 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     // down / inject and up each take the kernel of their own type (UD-Q8_K_XL: Q8_0 down and inject, BF16 up; one test for both ran the BF16 down kernel on Q8_0 weights: NaN)
     const bool q8 = is_q8(tdn), q8u = is_q8(tup);
     const bool injf = !final_ && !q8off_.count(tin.name) && tin.type == ref::F32;
-    static const int gr_mma_min = [] { const char* e = std::getenv("STRATA_METAL_GR_MMA_MIN"); return e ? std::atoi(e) : 3; }();
+    static const int gr_mma_min = [] { const char* e = std::getenv("STRATA_METAL_GR_MMA_MIN"); return e ? std::atoi(e) : 0; }();
     static const int gr_mma_ks = [] { const char* e = std::getenv("STRATA_METAL_GR_MMA_KS"); return (e && std::atoi(e) == 4) ? 4 : 8; }();
     const bool gr_mma = gr_mma_min > 0 && ntok >= gr_mma_min && ntok <= MAXT && f16_enc_ && ldb_ &&
                         q8 && q8u && !injf && LR <= 320 && (LR % 32) == 0 && (N % 32) == 0 &&
@@ -1708,16 +1707,21 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         // the trellis gate/up: 16 lanes a row, 2 rows a lane (expert_parity --bench --sweep, M4, TQK6, 10 experts: 166.6 us a layer
         // against 174.5 for 32,2,4 and 196.8 for 32,1,4; also the fastest at 2 and 3 tokens)
         const bool tq_ = tg_.type >= 144;
-        static const bool moe_f16_off = std::getenv("STRATA_METAL_MOE_F16") && std::string(std::getenv("STRATA_METAL_MOE_F16")) == "0";
-        const bool gu16 = !moe_f16_off && f16_enc_ && !stream_ && !had_gu(l) &&
-                          (tg_.type == ref::Q2_0 || tg_.type == ref::Q6_K || tg_.type == ref::Q8_0);
-        const bool dn16 = gu16 && !had_dn(l) &&
-                          (dq2 || td.type == ref::Q6_K || td.type == ref::Q8_0);
+        // Opt-in fp16 routed MoE for Q6_K/Q8_0 via STRATA_METAL_MOE_F16=1 (Q2_0 keeps its existing STRATA_METAL_F16 path).
+        // Q6_K/Q8_0 down uses moe_down16f (fp32 SwiGLU h + fp32 accumulators) so finite intermediates never overflow half.
+        static const bool moe_f16_q68 = std::getenv("STRATA_METAL_MOE_F16") && std::string(std::getenv("STRATA_METAL_MOE_F16")) == "1";
+        const bool gu16_q2 = f16_enc_ && !stream_ && tg_.type == ref::Q2_0 && dq2 && !had_gu(l) && !had_dn(l);
+        const bool gu16_q68 = moe_f16_q68 && f16_enc_ && !stream_ && !had_gu(l) &&
+                              (tg_.type == ref::Q6_K || tg_.type == ref::Q8_0);
+        const bool gu16 = gu16_q2 || gu16_q68;
+        const bool dn16_q2 = gu16_q2;
+        const bool dn16f = moe_f16_q68 && f16_enc_ && !stream_ && !had_dn(l) &&
+                           (td.type == ref::Q6_K || td.type == ref::Q8_0);
         const bool m4 = !m5_layout();
-        const bool gu16_m4 = m4 && gu16 && (tg_.type == ref::Q6_K || tg_.type == ref::Q8_0);
-        const bool dn16_m4 = m4 && dn16 && (td.type == ref::Q6_K || td.type == ref::Q8_0);
+        const bool gu16_m4 = m4 && gu16_q68;
+        const bool dn16_m4 = m4 && dn16f;
         int gl = tq_ ? 16 : (gu16_m4 ? 16 : 32), gr = tq_ ? 2 : 1, gs = 4, ds_ = 4;
-        // the down tile: Q2_0 8,1; else 4,2 - on non-M5 (M2/M4): fp16 Q6_K/Q8_0 fits 8,2 without spill;
+        // the down tile: Q2_0 8,1; else 4,2 - on non-M5 (M2/M4): moe_down16f Q6_K/Q8_0 fits 8,2 without spill;
         // fp32 Q5_1/Q6_K use 4,1 and Q8_0 uses 8,1 (4,2 spills in fp32: 24-36 GB/s, mac-kern 513fc615)
         int dl = (dq2 || dn16_m4 || (m4 && td.type == ref::Q8_0)) ? 8 : 4,
             dr = dq2 ? 1 : (dn16_m4 ? 2 : ((m4 && (td.type == ref::Q8_0 || td.type == ref::Q6_K || td.type == ref::Q5_1 || td.type == ref::Q5_0)) ? 1 : 2));
@@ -1749,10 +1753,10 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             nb_ = true;
             push(ds, d);
         }
-        const int dn_ty = dq2 ? 142 : (dn16 && td.type == ref::Q6_K ? 143 : td.type);
+        const int dn_ty = dq2 ? 142 : (dn16f && td.type == ref::Q6_K ? 143 : td.type);
         const std::string gun = std::string(gu16 ? "moe_gu16_" : "moe_gu_") + std::to_string(tg_.type) + "_" + std::to_string(gl) +
                                 "_" + std::to_string(gr) + "_" + std::to_string(gs);
-        const std::string dnn = std::string(dn16 ? "moe_down16_" : "moe_down_") + std::to_string(dn_ty) + "_" +
+        const std::string dnn = std::string(dn16_q2 ? "moe_down16_" : (dn16f ? "moe_down16f_" : "moe_down_")) + std::to_string(dn_ty) + "_" +
                                 std::to_string(dl) + "_" + std::to_string(dr) + "_" + std::to_string(ds_);
         mtl::Dispatch g;
         const mtl::Buffer& EW = stream_ ? st_->chunk(0) : W_;
@@ -1784,9 +1788,10 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         loop_lora(ds, l, kShDown, XH_.b, NFF, ysh_, 0, N, ntok);
         if (hd) had_rows(ds, lib_, "d:", h_, 0, h_, 0, ntok * TOPK, NFF, hsh_.handle ? &hsh_ : nullptr, false);   // H h, in place
         mtl::Dispatch dd;
-        dd.p = dn16 ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac, dnn + ak);
+        dd.p = (dn16_q2 || dn16f) ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac, dnn + ak);
         dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(h_)};
-        if (dn16) dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h16_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
+        if (dn16_q2) dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h16_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
+        else if (dn16f) dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
         if (stream_)
             for (int c = -1; c < 3; ++c)
                 dd.args.push_back(c < 0 ? mtl::Arg::B(st_->smap(), (size_t) l * 512 * 4) : mtl::Arg::B(st_->chunk(c + 1)));

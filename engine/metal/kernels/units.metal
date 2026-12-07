@@ -403,16 +403,17 @@ static inline float unit_combine16(thread const half* q, float4 sc, thread const
     }
     return sc.x * float(s0 + s1) + sc.y * float(s2 + s3) - (sc.z * xsum[0] + sc.w * xsum[1]);
 }
-// fp32-accumulated variant for MoE down (SwiGLU h16 can have large outliers where half partial sums lose precision or overflow)
+// fp32-activation, fp32-accumulated variant for MoE down (weights decoded to half to cut register pressure,
+// while SwiGLU h stays fp32 so large finite intermediates never overflow to half Inf)
 template <int UNIT>
-static inline float unit_combine16_f32(thread const half* q, float4 sc, thread const half* xs, thread const float* xsum) {
+static inline float unit_combine16_f32(thread const half* q, float4 sc, thread const float* xs, thread const float* xsum) {
     constexpr int H = UNIT / 2;
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
     for (int j = 0; j < H; j += 2) {
-        s0 = fma(float(q[j]), float(xs[j]), s0);
-        s1 = fma(float(q[j + 1]), float(xs[j + 1]), s1);
-        s2 = fma(float(q[H + j]), float(xs[H + j]), s2);
-        s3 = fma(float(q[H + j + 1]), float(xs[H + j + 1]), s3);
+        s0 = fma(float(q[j]), xs[j], s0);
+        s1 = fma(float(q[j + 1]), xs[j + 1], s1);
+        s2 = fma(float(q[H + j]), xs[H + j], s2);
+        s3 = fma(float(q[H + j + 1]), xs[H + j + 1], s3);
     }
     return sc.x * (s0 + s1) + sc.y * (s2 + s3) - (sc.z * xsum[0] + sc.w * xsum[1]);
 }
@@ -578,6 +579,22 @@ template <> struct X16<T_Q6_KR> {
         const int p0 = 256 * (u >> 3) + 128 * ((u >> 2) & 1) + 32 * (u & 1) + 16 * ((u >> 1) & 1);
         load16h(xp + p0, xs);
         load16h(xp + p0 + 64, xs + 16);
+        xsum[0] = xsum[1] = 0.0f;
+    }
+};
+template <int F> struct X16F;
+template <> struct X16F<T_Q6_KR> {
+    static inline void load(device const float* xp, int u, thread float* xs, thread float* xsum) {
+        const int p0 = 256 * (u >> 3) + 128 * ((u >> 2) & 1) + 32 * (u & 1) + 16 * ((u >> 1) & 1);
+        load16(xp + p0, xs);
+        load16(xp + p0 + 64, xs + 16);
+        xsum[0] = xsum[1] = 0.0f;
+    }
+};
+template <> struct X16F<T_Q8_0> {
+    static inline void load(device const float* xp, int u, thread float* xs, thread float* xsum) {
+        load16(xp + 32 * u, xs);
+        load16(xp + 32 * u + 16, xs + 16);
         xsum[0] = xsum[1] = 0.0f;
     }
 };
