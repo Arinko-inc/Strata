@@ -3905,7 +3905,7 @@ bool Window::load_logit_ban_mask(std::string& err) {
         return false;
     }
     if (n_vocab_ == 248320) {
-        const uint32_t protected_ids[] = {248044u, 248045u, 248058u, 248059u, 248068u, 248069u};
+        const uint32_t protected_ids[] = {248044u, 248045u, 248046u, 248058u, 248059u, 248068u, 248069u};
         for (uint32_t id : protected_ids) {
             if (((mask[id >> 5] >> (id & 31u)) & 1u) != 0u) {
                 err = "metal logit ban: bans protected Qwen4 control token " + std::to_string(id);
@@ -3971,8 +3971,18 @@ bool Window::sample_run(int row0, int n, const strata::kernels::SamplerParams& s
         if (ban_on_) {
             float* dst = sbias_.as<float>();
             const float neg_inf = -std::numeric_limits<float>::infinity();
-            for (int64_t i = 0; i < V; ++i)
-                if (((ban_mask_[(size_t) i >> 5] >> ((uint32_t) i & 31u)) & 1u) != 0u) dst[i] = neg_inf;
+            int64_t remaining = 0;
+            for (int64_t i = 0; i < V; ++i) {
+                if (((ban_mask_[(size_t) i >> 5] >> ((uint32_t) i & 31u)) & 1u) != 0u) {
+                    dst[i] = neg_inf;
+                } else if (!std::isnan(dst[i]) && dst[i] > neg_inf) {
+                    ++remaining;
+                }
+            }
+            if (remaining == 0) {
+                err = "metal sampler: logit_bias combined with STRATA_LOGIT_BAN_FILE bans the entire vocabulary";
+                return false;
+            }
         }
         flags |= 1u;
     } else if (ban_on_) {

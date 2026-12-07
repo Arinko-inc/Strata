@@ -345,6 +345,14 @@ bool Window::df2_bind(const std::string& vocab_file, std::string& err) {
                 std::fclose(vf);
             }
     }
+    auto cleanup_on_fail = [&]() {
+        auto rel = [&](mtl::Buffer& b) {
+            if (b.handle) { cx_->free(b); b = {}; }
+        };
+        rel(d.hq); rel(d.hsc); rel(d.own_head); rel(d.vmap); rel(d.wq); rel(d.pack);
+        d.ten.clear(); d.scoff.clear(); d.taps.clear();
+        d.loaded = false; d.bound = false; d.bytes = 0;
+    };
     const gguf::Tensor& out_t = T("output.weight");
     {
         const char* hm = std::getenv("STRATA_DF2_HEAD");
@@ -352,10 +360,10 @@ bool Window::df2_bind(const std::string& vocab_file, std::string& err) {
         const bool native = hm && std::string(hm) == "native";
         d.head_q4 = !native && ((hm && std::string(hm) == "q4") || (q4 && std::string(q4) == "1"));
         d.head_q8 = !native && !d.head_q4;
-        // STRATA_DF2_HEAD=native: the target's own head, whole (the community drafter's): no draft vocabulary, no gathered copy, the engine's GEMV on the target's rows
+        // STRATA_DF2_HEAD=native: the target's own head, whole (unless ban_on_ filters banned rows)
         if (native) vocab.clear();
     }
-    if (ban_on_ && (d.head_q8 || d.head_q4)) {
+    if (ban_on_) {
         std::vector<int32_t> filtered;
         if (vocab.empty()) {
             filtered.reserve((size_t) n_vocab_);
@@ -366,7 +374,11 @@ bool Window::df2_bind(const std::string& vocab_file, std::string& err) {
             for (int32_t id : vocab)
                 if (!is_banned(id)) filtered.push_back(id);
         }
-        if (filtered.empty()) { err = "dflash2: logit ban mask leaves empty draft vocabulary"; return false; }
+        if (filtered.empty()) {
+            cleanup_on_fail();
+            err = "dflash2: logit ban mask leaves empty draft vocabulary";
+            return false;
+        }
         vocab = std::move(filtered);
     }
     d.nd = vocab.empty() ? n_vocab_ : (int64_t) vocab.size();
@@ -374,7 +386,8 @@ bool Window::df2_bind(const std::string& vocab_file, std::string& err) {
     d.vmap = A(vocab.empty() ? 16 : 4 * vocab.size());
     if (!vocab.empty()) std::memcpy(d.vmap.ptr, vocab.data(), 4 * vocab.size());
     if (d.head_q4) {
-        // the head rows of the draft vocabulary requantized to Q4_0 in df2_mma4's fragment order: half the bandwidth of Q8_0 (lossless target verify)
+        // the head rows of the draft vocabulary requantized to Q4_0 (matching quantize_q4_0_ref) in df2_mma4's fragment order:
+        // half the bandwidth of Q8_0 (lossless target verify)
         const size_t rb = ref::row_bytes(out_t.type, N);
         const uint64_t nrow = (uint64_t) d.nd, nb = N / 32;
         const uint64_t nrt = (nrow + 7) / 8;
@@ -403,9 +416,9 @@ bool Window::df2_bind(const std::string& vocab_file, std::string& err) {
                             const float av = std::fabs(v);
                             if (av > amax) { amax = av; vmax = v; }
                         }
-                        const __fp16 dh = (__fp16) (vmax / -8.0f);
-                        const float df = (float) dh;
-                        if (!std::isfinite(df)) { bad_scale.store(true, std::memory_order_relaxed); return; }
+                        const float df = vmax / -8.0f;
+                        const __fp16 dh = (__fp16) df;
+                        if (!std::isfinite((float) dh)) { bad_scale.store(true, std::memory_order_relaxed); return; }
                         const float id = df != 0.0f ? 1.0f / df : 0.0f;
                         for (int j = 0; j < 32; ++j)
                             q4[j] = (uint8_t) std::clamp((int) std::floor(x[j] * id + 8.5f), 0, 15);
@@ -422,7 +435,11 @@ bool Window::df2_bind(const std::string& vocab_file, std::string& err) {
                 }
             });
         for (auto& x : th) x.join();
-        if (bad_scale.load(std::memory_order_relaxed)) { err = "dflash2: non-finite weight encountered while quantizing Q4_0 draft head"; return false; }
+        if (bad_scale.load(std::memory_order_relaxed)) {
+            cleanup_on_fail();
+            err = "dflash2: non-finite weight encountered while quantizing Q4_0 draft head";
+            return false;
+        }
     } else if (d.head_q8) {
         // the head rows of the draft vocabulary requantized to Q8_0 (the target's Q6_K / ... rows dequantized first) in df2_mm's layout: 3x fewer
         // cycles per round than the engine's GEMV on the Q6_K rows (STRATA_DF2_HEAD=native keeps those).  The logits differ by the Q8_0 rounding.
