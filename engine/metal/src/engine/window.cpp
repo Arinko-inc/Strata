@@ -1709,13 +1709,17 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         const bool tq_ = tg_.type >= 144;
         // Opt-in fp16 routed MoE for Q6_K/Q8_0 via STRATA_METAL_MOE_F16=1 (Q2_0 keeps its existing STRATA_METAL_F16 path).
         // Q6_K/Q8_0 down uses moe_down16f (fp32 SwiGLU h + fp32 accumulators) so finite intermediates never overflow half.
-        static const bool moe_f16_q68 = std::getenv("STRATA_METAL_MOE_F16") && std::string(std::getenv("STRATA_METAL_MOE_F16")) == "1";
-        const bool gu16_q2 = f16_enc_ && !stream_ && tg_.type == ref::Q2_0 && dq2 && !had_gu(l) && !had_dn(l);
-        const bool gu16_q68 = moe_f16_q68 && f16_enc_ && !stream_ && !had_gu(l) &&
+        static const int moe_f16_env = [] {
+            const char* e = std::getenv("STRATA_METAL_MOE_F16");
+            if (!e || *e == '\0') return -1;
+            return std::string(e) == "1" ? 1 : (std::string(e) == "0" ? 0 : -1);
+        }();
+        const bool gu16_q2 = moe_f16_env != 0 && f16_enc_ && !stream_ && tg_.type == ref::Q2_0 && dq2 && !had_gu(l) && !had_dn(l);
+        const bool gu16_q68 = moe_f16_env == 1 && f16_enc_ && !stream_ && !had_gu(l) &&
                               (tg_.type == ref::Q6_K || tg_.type == ref::Q8_0);
         const bool gu16 = gu16_q2 || gu16_q68;
         const bool dn16_q2 = gu16_q2;
-        const bool dn16f = moe_f16_q68 && f16_enc_ && !stream_ && !had_dn(l) &&
+        const bool dn16f = moe_f16_env == 1 && f16_enc_ && !stream_ && !had_dn(l) &&
                            (td.type == ref::Q6_K || td.type == ref::Q8_0);
         const bool m4 = !m5_layout();
         const bool gu16_m4 = m4 && gu16_q68;

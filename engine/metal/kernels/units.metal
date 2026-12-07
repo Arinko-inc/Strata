@@ -593,9 +593,7 @@ template <> struct X16F<T_Q6_KR> {
 };
 template <> struct X16F<T_Q8_0> {
     static inline void load(device const float* xp, int u, thread float* xs, thread float* xsum) {
-        load16(xp + 32 * u, xs);
-        load16(xp + 32 * u + 16, xs + 16);
-        xsum[0] = xsum[1] = 0.0f;
+        X<T_Q8_0>::load(xp, xp, u, xs, xsum);
     }
 };
 template <> struct X16<T_IQ4_XS> {
