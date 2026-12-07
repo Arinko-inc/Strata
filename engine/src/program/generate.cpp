@@ -4330,18 +4330,11 @@ int main(int argc, char** argv) {
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
         else if (a == "--draft-tap") {
             const std::string v = next("--draft-tap");
-#if defined(STRATA_GPU_METAL)
-            if (v != "output") {   // the Metal window writes each layer's completed output itself (metal/src/engine/window.cpp); nothing there takes the block input
-                std::fprintf(stderr, "strata generate: --draft-tap block-input is not implemented on the Metal engine (its taps are the layer's completed output)\n");
-                return 2;
-            }
-#else
             if (v == "block-input" || v == "block_input" || v == "block") o.draft_tap_block = true;
             else if (v != "output") {
                 std::fprintf(stderr, "strata generate: --draft-tap takes output or block-input\n");
                 return 2;
             }
-#endif
         }
         else if (a == "--draft-fallback") {
             o.draft_fallback = next("--draft-fallback");
@@ -20861,7 +20854,7 @@ int main(int argc, char** argv) {
                                          "from a session file, or its log was evicted): it drafts poorly for the first rounds (the answers are the same)\n",
                                  (long long) std::max<int64_t>(df2.last_missing, 1));
                 if (multi_gpu) df2_stage_prompt_taps_begin(std::max<int64_t>(0, n - 2047));
-                else sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048);
+                else sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048, o.draft_tap_block);
             }
 #endif
             const int64_t read_from = reread_to > 0 ? 0 : resume;
@@ -24875,7 +24868,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) {   // the drafter's context: the last 2047 prompt rows' taps
             df2.reset();
-            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048);
+            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048, o.draft_tap_block);
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd); return df2.context(taps, rows, pos0, e); };
         }
 #endif
