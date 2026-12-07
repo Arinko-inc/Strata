@@ -403,6 +403,19 @@ static inline float unit_combine16(thread const half* q, float4 sc, thread const
     }
     return sc.x * float(s0 + s1) + sc.y * float(s2 + s3) - (sc.z * xsum[0] + sc.w * xsum[1]);
 }
+// fp32-accumulated variant for MoE down (SwiGLU h16 can have large outliers where half partial sums lose precision or overflow)
+template <int UNIT>
+static inline float unit_combine16_f32(thread const half* q, float4 sc, thread const half* xs, thread const float* xsum) {
+    constexpr int H = UNIT / 2;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int j = 0; j < H; j += 2) {
+        s0 = fma(float(q[j]), float(xs[j]), s0);
+        s1 = fma(float(q[j + 1]), float(xs[j + 1]), s1);
+        s2 = fma(float(q[H + j]), float(xs[H + j]), s2);
+        s3 = fma(float(q[H + j + 1]), float(xs[H + j + 1]), s3);
+    }
+    return sc.x * (s0 + s1) + sc.y * (s2 + s3) - (sc.z * xsum[0] + sc.w * xsum[1]);
+}
 // a 32-bit word of nibble bytes (the K-quants' mask trick) split into two 16-bit halves: the bytes come out with the
 // factors 1, 2^8, 1, 2^8 - the 2^-8 plane, which half holds (values <= 31 * 256)
 static inline void bytes4h(uint w, thread half* q) {
@@ -448,8 +461,12 @@ template <> struct Dec16<T_Q6_K> {
     static inline void run(device const uchar* row, int u, thread half* q, thread float4& sc, threadgroup const uint*) {
         device const uchar* b = row + (u >> 3) * 210;
         const int n = (u >> 2) & 1, m = (u >> 1) & 1, p = u & 1;
-        device const ushort* ql = (device const ushort*)(b + 64 * n + 32 * p + 16 * m);
-        device const ushort* qh = (device const ushort*)(b + 128 + 32 * n + 16 * m);
+        device const packed_ushort4* ql4 = (device const packed_ushort4*)(b + 64 * n + 32 * p + 16 * m);
+        device const packed_ushort4* qh4 = (device const packed_ushort4*)(b + 128 + 32 * n + 16 * m);
+        const ushort4 l0 = ushort4(ql4[0]), l1 = ushort4(ql4[1]);
+        const ushort4 h0 = ushort4(qh4[0]), h1 = ushort4(qh4[1]);
+        const ushort ql[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
+        const ushort qh[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
         device const char* scs = (device const char*)(b + 192);
         const float d = rdh(b + 208);
         for (int w = 0; w < 8; ++w) {
@@ -528,6 +545,40 @@ template <> struct X16<T_Q6_K> {
         load16h(xp + p0 + 64, xs + 16);
         xsum[0] = s16[p0 >> 4];
         xsum[1] = s16[(p0 >> 4) + 4];
+    }
+};
+// Q6_K with raw half activations (routed down over h16): q = code - 32 directly in half, no xsum or 2^-8 pre-scaling
+template <> struct Dec16<T_Q6_KR> {
+    static inline void run(device const uchar* row, int u, thread half* q, thread float4& sc, threadgroup const uint*) {
+        device const uchar* b = row + (u >> 3) * 210;
+        const int n = (u >> 2) & 1, m = (u >> 1) & 1, p = u & 1;
+        device const packed_ushort4* ql4 = (device const packed_ushort4*)(b + 64 * n + 32 * p + 16 * m);
+        device const packed_ushort4* qh4 = (device const packed_ushort4*)(b + 128 + 32 * n + 16 * m);
+        const ushort4 l0 = ushort4(ql4[0]), l1 = ushort4(ql4[1]);
+        const ushort4 h0 = ushort4(qh4[0]), h1 = ushort4(qh4[1]);
+        const ushort ql[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
+        const ushort qh[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+        device const char* scs = (device const char*)(b + 192);
+        const float d = rdh(b + 208);
+        for (int w = 0; w < 8; ++w) {
+            const ushort l = ql[w], h = qh[w];
+            const ushort v0 = (l & 0x0F0F) | (((h >> (2 * p)) & 0x0303) << 4);
+            const ushort v1 = ((l >> 4) & 0x0F0F) | (((h >> (2 * p + 4)) & 0x0303) << 4);
+            q[2 * w]          = half(int(v0 & 0x3Fu) - 32);
+            q[2 * w + 1]      = half(int((v0 >> 8) & 0x3Fu) - 32);
+            q[16 + 2 * w]     = half(int(v1 & 0x3Fu) - 32);
+            q[16 + 2 * w + 1] = half(int((v1 >> 8) & 0x3Fu) - 32);
+        }
+        const float d1 = d * float(scs[8 * n + m + 2 * p]), d2 = d * float(scs[8 * n + m + 2 * p + 4]);
+        sc = float4(d1, d2, 0.0f, 0.0f);
+    }
+};
+template <> struct X16<T_Q6_KR> {
+    static inline void load(device const half* xp, device const float*, int u, thread half* xs, thread float* xsum) {
+        const int p0 = 256 * (u >> 3) + 128 * ((u >> 2) & 1) + 32 * (u & 1) + 16 * ((u >> 1) & 1);
+        load16h(xp + p0, xs);
+        load16h(xp + p0 + 64, xs + 16);
+        xsum[0] = xsum[1] = 0.0f;
     }
 };
 template <> struct X16<T_IQ4_XS> {

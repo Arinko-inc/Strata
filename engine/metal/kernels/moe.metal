@@ -296,8 +296,10 @@ kernel void moe_down(device const uchar* W [[buffer(0)]], device const float* h 
                      ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int RG = 32 / LPR;
     threadgroup uint tab[fmt<F>::TAB];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int g = int(tg.y);
     if (g >= plan[P_NG]) return;
     const int li = lane % LPR;
@@ -401,8 +403,10 @@ kernel void moe_down_k(device const uchar* W [[buffer(0)]], device const float* 
                        ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int RG = 32 / LPR;
     threadgroup uint tab[fmt<F>::TAB];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int g = int(tg.y);
     if (g >= plan[P_NG]) return;
     const int li = lane % LPR;
@@ -520,8 +524,10 @@ kernel void moe_gu16(device const uchar* W [[buffer(0)]], device const half* x [
                      ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int RG = 32 / LPR;
     threadgroup uint tab[fmt<F>::TAB];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int g = int(tg.y);
     if (g >= plan[P_NG]) return;
     const int li = lane % LPR;
@@ -557,7 +563,7 @@ static inline void dn_body16(device const uchar* d0, device const half* h16, dev
             half xs[UNIT];
             float xsum[2];
             X16<F>::load(h16 + (c + t) * int(a.n_ff), nullptr, u, xs, xsum);
-            for (int r = 0; r < NR; ++r) ac[r][t] += unit_combine16<UNIT>(q[r], sc[r], xs, xsum);
+            for (int r = 0; r < NR; ++r) ac[r][t] += unit_combine16_f32<UNIT>(q[r], sc[r], xs, xsum);
         }
     }
     for (int r = 0; r < NR; ++r)
@@ -575,8 +581,10 @@ kernel void moe_down16(device const uchar* W [[buffer(0)]], device const half* h
                        ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int RG = 32 / LPR;
     threadgroup uint tab[fmt<F>::TAB];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int g = int(tg.y);
     if (g >= plan[P_NG]) return;
     const int li = lane % LPR;
@@ -596,11 +604,13 @@ kernel void moe_down16(device const uchar* W [[buffer(0)]], device const half* h
 #define DN16_(F, L, R, S) template [[host_name("moe_down16_" #F "_" #L "_" #R "_" #S)]] kernel decltype(moe_down16<F, L, R, S>) moe_down16<F, L, R, S>;
 #define GU16(F, L, R, S) GU16_(F, L, R, S)   // F expanded to its number before the name is made
 #define DN16(F, L, R, S) DN16_(F, L, R, S)
-GU16(T_Q2_0, 32, 1, 4) GU16(T_Q2_0, 32, 2, 4) GU16(T_Q2_0, 32, 4, 4) GU16(T_Q2_0, 32, 2, 2) GU16(T_Q2_0, 32, 2, 8)
-GU16(T_Q2_0, 32, 1, 8) GU16(T_Q2_0, 16, 1, 4) GU16(T_Q2_0, 16, 2, 4) GU16(T_Q2_0, 8, 1, 4) GU16(T_Q2_0, 8, 2, 4) GU16(T_Q2_0, 8, 1, 2)
-DN16(T_Q2_0R, 8, 1, 4) DN16(T_Q2_0R, 8, 2, 4) DN16(T_Q2_0R, 8, 4, 4) DN16(T_Q2_0R, 4, 1, 4) DN16(T_Q2_0R, 4, 2, 4)
-DN16(T_Q2_0R, 4, 4, 4) DN16(T_Q2_0R, 8, 1, 8) DN16(T_Q2_0R, 8, 2, 8) DN16(T_Q2_0R, 16, 1, 4) DN16(T_Q2_0R, 16, 2, 4)
-DN16(T_Q2_0R, 32, 1, 4) DN16(T_Q2_0R, 2, 2, 4)
+#define GU16_SET(F) GU16(F, 32, 1, 4) GU16(F, 32, 2, 4) GU16(F, 32, 4, 4) GU16(F, 32, 2, 2) GU16(F, 32, 2, 8) \
+                    GU16(F, 32, 1, 8) GU16(F, 16, 1, 4) GU16(F, 16, 2, 4) GU16(F, 8, 1, 4) GU16(F, 8, 2, 4) GU16(F, 8, 1, 2)
+#define DN16_SET(F) DN16(F, 8, 1, 4) DN16(F, 8, 2, 4) DN16(F, 8, 4, 4) DN16(F, 4, 1, 4) DN16(F, 4, 2, 4) \
+                    DN16(F, 4, 4, 4) DN16(F, 8, 1, 8) DN16(F, 8, 2, 8) DN16(F, 16, 1, 4) DN16(F, 16, 2, 4) \
+                    DN16(F, 32, 1, 4) DN16(F, 2, 2, 4)
+GU16_SET(T_Q2_0) GU16_SET(T_Q6_K) GU16_SET(T_Q8_0)
+DN16_SET(T_Q2_0R) DN16_SET(T_Q6_KR) DN16_SET(T_Q8_0)
 #endif   // STRATA_METAL_F16
 // Gyro-Coder-L: the pair-trellis experts (TQP5 / TQP6 / TQP7), any of the three in a gate/up or down position
 GU_SET(T_TQP5) GU_SET(T_TQP6) GU_SET(T_TQP7)

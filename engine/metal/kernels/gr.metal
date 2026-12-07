@@ -291,3 +291,206 @@ template [[host_name("gr_downp_q8_8_8")]] kernel decltype(gr_down_f<8, 8, T_Q8_0
 template [[host_name("gr_downp_q8f_8_8")]] kernel decltype(gr_down_f<8, 8, T_Q8_0, T_F32, 1>) gr_down_f<8, 8, T_Q8_0, T_F32, 1>;
 template [[host_name("gr_downp_bf16f_8_8")]] kernel decltype(gr_down_f<8, 8, T_BF16, T_F32, 1>) gr_down_f<8, 8, T_BF16, T_F32, 1>;
 template [[host_name("gr_upp_q8")]] kernel decltype(gr_up_f<T_Q8_0, 1>) gr_up_f<T_Q8_0, 1>;
+
+#ifdef STRATA_METAL_F16
+// gr_norm2_h: gr_norm2 also writing xn as half (xnh) for simdgroup_half8x8 HC down
+kernel void gr_norm2_h(device float* R [[buffer(0)]], device const float* bo [[buffer(1)]],
+                       device const float* inj [[buffer(2)]], device const float* w_norm [[buffer(3)]],
+                       device float* xn [[buffer(4)]], constant GrArgs& a [[buffer(5)]],
+                       device half* xnh [[buffer(6)]],
+                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int NJ = GR_NJ;
+    threadgroup float part[8];
+    const uint c = tg.x, t = tg.y, n = a.n_embd;
+    device float* r = R + (t * a.hc + c) * n;
+    device const float* b = bo + t * n;
+    device const float* w = w_norm + c * n;
+    float rv[NJ], wv[NJ], bv[NJ];
+    for (int j = 0; j < NJ; ++j) rv[j] = r[tid + 256 * j];
+    if (a.apply)
+        for (int j = 0; j < NJ; ++j) bv[j] = b[tid + 256 * j];
+    for (int j = 0; j < NJ; ++j) wv[j] = w[tid + 256 * j];
+    const float g = a.apply ? 2.0f / (1.0f + exp(-inj[t * a.hc + c] / float(a.hc))) : 0.0f;
+    float ss = 0.0f;
+    for (int j = 0; j < NJ; ++j) {
+        float v = rv[j];
+        if (a.apply) {
+            v = fma(bv[j], g, v);
+            rv[j] = v;
+        }
+        ss = fma(v, v, ss);
+    }
+    if (a.apply)
+        for (int j = 0; j < NJ; ++j) r[tid + 256 * j] = rv[j];
+    ss = simd_sum(ss);
+    if (lane == 0) part[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (int i = 0; i < 8; ++i) tot += part[i];
+    const float rs = rsqrt(tot / float(n) + a.eps);
+    device float* o = xn + (t * a.hc + c) * n;
+    device half* oh = xnh + (t * a.hc + c) * n;
+    for (int j = 0; j < NJ; ++j) {
+        const float xv = rv[j] * wv[j] * rs;
+        o[tid + 256 * j] = xv;
+        oh[tid + 256 * j] = half(xv);
+    }
+}
+
+// gr_down16_q8<KS>: Q8_0 HC down+inject using simdgroup_half8x8 (8 rows per threadgroup, KS simdgroups split-K).
+// Also writes lo as half (loh) for gr_up16_q8.
+template <int KS>
+kernel void gr_down16_q8(device const uchar* w_down [[buffer(0)]], device const uchar* w_inject [[buffer(1)]],
+                         device const half* xnh [[buffer(2)]], device float* lo [[buffer(3)]],
+                         device float* inject [[buffer(4)]], constant GrArgs& a [[buffer(5)]],
+                         device half* loh [[buffer(6)]],
+                         uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                         ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[KS][64];
+    const uint nrows = a.hc_lr + a.hc;
+    const uint nin = a.hc * a.n_embd;
+    const uint nb = nin / 32u;
+    const uint rb = nb * 34u;
+    const uint qid = uint(lane) >> 2;
+    const uint fm = (qid & 4u) + ((uint(lane) >> 1) & 3u);
+    const uint fn = (qid & 2u) * 2u + (uint(lane) & 1u) * 2u;
+    const uint row = tg.x * 8u + fm;
+    const uint rr = min(row, nrows - 1u);
+    device const uchar* rp = (rr < a.hc_lr) ? (w_down + ulong(rr) * rb) : (w_inject + ulong(rr - a.hc_lr) * rb);
+    const uint b0 = nb * uint(sg) / uint(KS), b1 = nb * (uint(sg) + 1u) / uint(KS);
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint b = b0; b < b1; ++b) {
+        simdgroup_half8x8 B0, B1, B2, B3;
+        simdgroup_load(B0, xnh + b * 32u + 0u,  nin, ulong2(0, 0), true);
+        simdgroup_load(B1, xnh + b * 32u + 8u,  nin, ulong2(0, 0), true);
+        simdgroup_load(B2, xnh + b * 32u + 16u, nin, ulong2(0, 0), true);
+        simdgroup_load(B3, xnh + b * 32u + 24u, nin, ulong2(0, 0), true);
+        device const uchar* blk = rp + ulong(b) * 34ul;
+        const float d = float(*(device const half*)blk);
+        device const uchar* q = blk + 2;
+        const char2 c0 = *(device const char2*)(q + 0u + fn);
+        const char2 c1 = *(device const char2*)(q + 8u + fn);
+        const char2 c2 = *(device const char2*)(q + 16u + fn);
+        const char2 c3 = *(device const char2*)(q + 24u + fn);
+        simdgroup_half8x8 A0, A1, A2, A3;
+        A0.thread_elements()[0] = half(c0.x); A0.thread_elements()[1] = half(c0.y);
+        A1.thread_elements()[0] = half(c1.x); A1.thread_elements()[1] = half(c1.y);
+        A2.thread_elements()[0] = half(c2.x); A2.thread_elements()[1] = half(c2.y);
+        A3.thread_elements()[0] = half(c3.x); A3.thread_elements()[1] = half(c3.y);
+        simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_multiply_accumulate(C, A0, B0, C);
+        simdgroup_multiply_accumulate(C, A1, B1, C);
+        simdgroup_multiply_accumulate(C, A2, B2, C);
+        simdgroup_multiply_accumulate(C, A3, B3, C);
+        acc0 = fma(d, C.thread_elements()[0], acc0);
+        acc1 = fma(d, C.thread_elements()[1], acc1);
+    }
+    red[sg][lane] = acc0;
+    red[sg][32u + lane] = acc1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && row < nrows) {
+        float v0 = 0.0f, v1 = 0.0f;
+        for (int k = 0; k < KS; ++k) { v0 += red[k][lane]; v1 += red[k][32u + lane]; }
+        if (row < a.hc_lr) {
+            if (int(fn) < GR_NTOK) {
+                const float z = v0 / float(a.hc), yv = z / (1.0f + exp(-z));
+                lo[fn * a.hc_lr + row] = yv;
+                loh[fn * a.hc_lr + row] = half(yv);
+            }
+            if (int(fn + 1u) < GR_NTOK) {
+                const float z = v1 / float(a.hc), yv = z / (1.0f + exp(-z));
+                lo[(fn + 1u) * a.hc_lr + row] = yv;
+                loh[(fn + 1u) * a.hc_lr + row] = half(yv);
+            }
+        } else {
+            const uint ci = row - a.hc_lr;
+            if (int(fn) < GR_NTOK) inject[fn * a.hc + ci] = v0;
+            if (int(fn + 1u) < GR_NTOK) inject[(fn + 1u) * a.hc + ci] = v1;
+        }
+    }
+}
+template [[host_name("gr_down16_q8_4")]] kernel decltype(gr_down16_q8<4>) gr_down16_q8<4>;
+template [[host_name("gr_down16_q8_8")]] kernel decltype(gr_down16_q8<8>) gr_down16_q8<8>;
+
+// gr_up16_q8: 8 simdgroups = 4 streams x 2 tiles of 8 d = 64 rows per threadgroup, staging loh in threadgroup memory
+// and computing gate = sigmoid(w_up . loh) via simdgroup_half8x8 MMA.
+kernel void gr_up16_q8(device const uchar* w_up [[buffer(0)]], device const half* loh [[buffer(1)]],
+                       device const float* xn [[buffer(2)]], device float* xp [[buffer(3)]],
+                       constant GrArgs& a [[buffer(4)]],
+                       uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half lo_tg[8][320];
+    threadgroup float gate[8][4][16];
+    threadgroup float msum[8][16];
+    const uint n = a.n_embd, lr = a.hc_lr, nb = lr / 32u, rb = nb * 34u;
+    for (uint e = tid; e < 8u * lr; e += 256u) {
+        const uint t = e / lr, k = e - t * lr;
+        lo_tg[t][k] = (int(t) < GR_NTOK) ? loh[t * lr + k] : half(0);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint c = uint(sg) >> 1;
+    const uint d_base = 8u * (uint(sg) & 1u);
+    const uint qid = uint(lane) >> 2;
+    const uint fm = (qid & 4u) + ((uint(lane) >> 1) & 3u);
+    const uint fn = (qid & 2u) * 2u + (uint(lane) & 1u) * 2u;
+    const uint dl = d_base + fm;
+    const uint d = tg.x * 16u + dl;
+    device const uchar* rp = w_up + ulong(c * n + d) * rb;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        simdgroup_half8x8 B0, B1, B2, B3;
+        simdgroup_load(B0, &lo_tg[0][b * 32u + 0u],  320u, ulong2(0, 0), true);
+        simdgroup_load(B1, &lo_tg[0][b * 32u + 8u],  320u, ulong2(0, 0), true);
+        simdgroup_load(B2, &lo_tg[0][b * 32u + 16u], 320u, ulong2(0, 0), true);
+        simdgroup_load(B3, &lo_tg[0][b * 32u + 24u], 320u, ulong2(0, 0), true);
+        device const uchar* blk = rp + ulong(b) * 34ul;
+        const float sc = float(*(device const half*)blk);
+        device const uchar* q = blk + 2;
+        const char2 c0 = *(device const char2*)(q + 0u + fn);
+        const char2 c1 = *(device const char2*)(q + 8u + fn);
+        const char2 c2 = *(device const char2*)(q + 16u + fn);
+        const char2 c3 = *(device const char2*)(q + 24u + fn);
+        simdgroup_half8x8 A0, A1, A2, A3;
+        A0.thread_elements()[0] = half(c0.x); A0.thread_elements()[1] = half(c0.y);
+        A1.thread_elements()[0] = half(c1.x); A1.thread_elements()[1] = half(c1.y);
+        A2.thread_elements()[0] = half(c2.x); A2.thread_elements()[1] = half(c2.y);
+        A3.thread_elements()[0] = half(c3.x); A3.thread_elements()[1] = half(c3.y);
+        simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_multiply_accumulate(C, A0, B0, C);
+        simdgroup_multiply_accumulate(C, A1, B1, C);
+        simdgroup_multiply_accumulate(C, A2, B2, C);
+        simdgroup_multiply_accumulate(C, A3, B3, C);
+        acc0 = fma(sc, C.thread_elements()[0], acc0);
+        acc1 = fma(sc, C.thread_elements()[1], acc1);
+    }
+    if (int(fn) < GR_NTOK) gate[fn][c][dl] = 1.0f / (1.0f + exp(-acc0));
+    if (int(fn + 1u) < GR_NTOK) gate[fn + 1u][c][dl] = 1.0f / (1.0f + exp(-acc1));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int t = tid / 16, j = tid & 15;
+    if (t < GR_NTOK) {
+        const int dd = int(tg.x) * 16 + j;
+        const int hc = int(a.hc);
+        float m = 0.0f;
+        for (int cc = 0; cc < hc; ++cc) m = fma(xn[(t * hc + cc) * int(n) + dd], gate[t][cc][j], m);
+        m = m / float(hc);
+        const uint plane = a.n_tok * n;
+        device float* raw = xp + t * int(n) + dd;
+        const float q2s[8] = {1.0f, 0.25f, 0.0625f, 0.015625f, 0.00390625f, 0.0009765625f, 0.000244140625f,
+                              0.00006103515625f};
+        const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
+        raw[0] = m;
+        raw[plane] = m * q2s[j & 7];
+        raw[2 * plane] = m * p4s[j & 3];
+        raw[3 * plane] = (j & 1) ? m * 0.00390625f : m;
+        if (xh16) put_x16(xp, plane, uint(t) * n + uint(dd), uint(j), m);
+        msum[t][j] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < GR_NTOK && j == 0) {
+        float s0 = 0.0f, s1 = 0.0f;
+        for (int k = 0; k < 16; k += 2) { s0 += msum[t][k]; s1 += msum[t][k + 1]; }
+        xp[4 * a.n_tok * n + uint(t) * (n / 16u) + tg.x] = s0 + s1;
+    }
+}
+#endif   // STRATA_METAL_F16

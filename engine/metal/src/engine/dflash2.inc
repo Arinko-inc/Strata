@@ -589,11 +589,24 @@ void Window::df2_mm4(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& qs, size
     }
     const size_t xh_off = (reuse && d.fuse_h) ? x_off / 2 : 0;   // fused: the producer wrote all rows, a GEMM on rows 1.. starts at their half offset
     struct MmaQArgs { uint32_t K, rows, y_stride, x_stride; } a{K, rows, y_stride, K};
+    static const std::pair<int, int> m4s = [] {
+        int rt = 2, sg = 8;
+        if (const char* e = std::getenv("STRATA_DF2_MMA4S")) {
+            int r = 0, s = 0;
+            if (std::sscanf(e, "%d,%d", &r, &s) == 2 &&
+                ((r == 1 && (s == 2 || s == 4 || s == 8)) || (r == 2 && (s == 4 || s == 8)))) {
+                rt = r; sg = s;
+            }
+        }
+        return std::make_pair(rt, sg);
+    }();
+    const int rt = m4s.first, sg = m4s.second;
+    const std::string fn = "df2_mma4s_" + std::to_string(rt) + "_" + std::to_string(sg);
     mtl::Dispatch dd;
-    dd.p = P(ldf2_, "df2_mma4s_2_8", {}, "df2_mma4s_2_8");
+    dd.p = P(ldf2_, fn, {}, fn);
     dd.args = {mtl::Arg::B(qs, qs_off), mtl::Arg::B(sc, sc_off), mtl::Arg::B(d.xh, xh_off), mtl::Arg::B(y), mtl::Arg::V(a)};
-    dd.grid[0] = ((rows + 7) / 8 + 1) / 2;
-    dd.tg[0] = 8 * 32;
+    dd.grid[0] = ((rows + 7) / 8 + (uint32_t) rt - 1) / (uint32_t) rt;
+    dd.tg[0] = (uint32_t) (sg * 32);
     push(ds, dd);
 }
 
@@ -762,12 +775,25 @@ void Window::df2_block_list(std::vector<mtl::Dispatch>& ds) {
                 push(ds, c);
             }
             struct MmaQArgs { uint32_t K, rows, y_stride, x_stride; } ha{(uint32_t) N, (uint32_t) d.nd, (uint32_t) d.nd, (uint32_t) N};
+            int hrt = d.head_q4 ? 4 : 2, hsg = d.head_q4 ? 2 : 4;
+            if (const char* e = std::getenv("STRATA_DF2_HEAD_TILE")) {
+                int r = 0, s = 0;
+                if (std::sscanf(e, "%d,%d", &r, &s) == 2) {
+                    const bool ok4 = d.head_q4 && ((r == 1 && (s == 2 || s == 4 || s == 8)) ||
+                                                   (r == 2 && (s == 2 || s == 4)) ||
+                                                   (r == 4 && (s == 2 || s == 4)));
+                    const bool ok8 = !d.head_q4 && ((r == 1 && (s == 4 || s == 8)) ||
+                                                    (r == 2 && (s == 4 || s == 8)) ||
+                                                    (r == 4 && s == 4));
+                    if (ok4 || ok8) { hrt = r; hsg = s; }
+                }
+            }
+            const std::string hfn = std::string(d.head_q4 ? "df2_mma4_" : "df2_mma8_") + std::to_string(hrt) + "_" + std::to_string(hsg);
             mtl::Dispatch h8;
-            const char* hfn = d.head_q4 ? "df2_mma4_2_4" : "df2_mma8_2_4";
             h8.p = P(ldf2_, hfn, {}, hfn);
             h8.args = {mtl::Arg::B(d.hq), mtl::Arg::B(d.hsc), mtl::Arg::B(d.xh, d.fuse_h ? (size_t) N * 2 : 0), mtl::Arg::B(d.logits), mtl::Arg::V(ha)};
-            h8.grid[0] = (((uint32_t) d.nd + 7) / 8 + 7) / 8;
-            h8.tg[0] = 4 * 32;
+            h8.grid[0] = (((uint32_t) d.nd + 7) / 8 + (uint32_t) (hrt * hsg) - 1) / (uint32_t) (hrt * hsg);
+            h8.tg[0] = (uint32_t) (hsg * 32);
             push(ds, h8);
         }
     } else {

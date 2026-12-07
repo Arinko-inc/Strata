@@ -48,6 +48,7 @@ static inline void put_x16(device float* xp, uint plane, uint idx, uint jj, floa
 #define T_NVFP4 40   // ModelOpt NVFP4: 64 values = 4 x 16 sub-blocks with UE4M3 scales + E2M1 nibbles (36-byte blocks)
 #define T_Q2_0 42
 #define T_Q2_0R 142   // Q2_0 read with raw activations (codes - 1 in the decoder; no prepared x needed)
+#define T_Q6_KR 143   // Q6_K read with raw half activations (codes - 32 in the decoder; no 2^-8 plane or xsum needed)
 #define T_TQ2T 144    // agentionai's trellis types (Gyro): 128 values a block, 34 / 26 / 30 bytes, Hadamard-folded experts
 #define T_TQK6 145
 #define T_TQK7 146
@@ -75,6 +76,7 @@ template <> struct fmt<T_Q3_K>    { enum { QK = 256, BB = 110, UNIT = 32, TAB = 
 template <> struct fmt<T_Q4_K>    { enum { QK = 256, BB = 144, UNIT = 32, TAB = 1 }; };
 template <> struct fmt<T_Q5_K>    { enum { QK = 256, BB = 176, UNIT = 32, TAB = 1 }; };
 template <> struct fmt<T_Q6_K>    { enum { QK = 256, BB = 210, UNIT = 32, TAB = 1 }; };
+template <> struct fmt<T_Q6_KR>   { enum { QK = 256, BB = 210, UNIT = 32, TAB = 1 }; };
 template <> struct fmt<T_NVFP4>   { enum { QK = 64,  BB = 36,  UNIT = 16, TAB = 1 }; };
 template <> struct fmt<T_BF16>    { enum { QK = 16,  BB = 32,  UNIT = 16, TAB = 1 }; };
 template <> struct fmt<T_F32>     { enum { QK = 16,  BB = 64,  UNIT = 16, TAB = 1 }; };
@@ -398,6 +400,7 @@ template <> inline void load_tab<T_Q3_K>(threadgroup uint*, ushort, ushort) {}
 template <> inline void load_tab<T_Q4_K>(threadgroup uint*, ushort, ushort) {}
 template <> inline void load_tab<T_Q5_K>(threadgroup uint*, ushort, ushort) {}
 template <> inline void load_tab<T_Q6_K>(threadgroup uint*, ushort, ushort) {}
+template <> inline void load_tab<T_Q6_KR>(threadgroup uint*, ushort, ushort) {}
 template <> inline void load_tab<T_NVFP4>(threadgroup uint*, ushort, ushort) {}
 template <> inline void load_tab<T_BF16>(threadgroup uint*, ushort, ushort) {}
 template <> inline void load_tab<T_F32>(threadgroup uint*, ushort, ushort) {}

@@ -242,6 +242,97 @@ kernel void gemv16(device const uchar* W [[buffer(0)]], device const half* xp [[
                     GV16(F, 2, 1, 4, 1) GV16(F, 2, 2, 4, 1) GV16(F, 1, 1, 4, 1)
 GV16_SET(T_Q2_K) GV16_SET(T_Q3_K) GV16_SET(T_Q4_K) GV16_SET(T_Q5_K) GV16_SET(T_Q6_K) GV16_SET(T_Q8_0)
 GV16_SET(T_IQ4_XS) GV16_SET(T_IQ3_XXS) GV16_SET(T_IQ3_S) GV16_SET(T_Q2_0) GV16_SET(T_NVFP4)
+
+// gemm16_q8: in-place GGUF Q8_0 (34B/block, no repack) x half activations [NTOK][K] using Apple simdgroup_half8x8 MMA
+// with fp32 simdgroup_float8x8 accumulation. Supports NTOK in 1..8 (MAXT=8 padded x buffer) and split-K (KS).
+template <int RT, int SG, int KS>
+kernel void gemm16_q8(device const uchar* W [[buffer(0)]], device const half* xp [[buffer(1)]],
+                      device const float* s16 [[buffer(2)]], device float* y [[buffer(3)]], constant GemvArgs& a [[buffer(4)]],
+                      uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                      ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int RS = SG / KS;
+    threadgroup float red[KS > 1 ? KS * RS * RT * 2 * 32 : 1];
+    const uint ks = uint(sg) / uint(RS), rs = uint(sg) % uint(RS);
+    const uint nrt_total = (a.n_out + 7u) / 8u;
+    const uint rt0 = (tg.x * uint(RS) + rs) * uint(RT);
+    if (KS == 1 && rt0 >= nrt_total) return;
+    const uint qid = uint(lane) >> 2;
+    const uint fm = (qid & 4u) + ((uint(lane) >> 1) & 3u);
+    const uint fn = (qid & 2u) * 2u + (uint(lane) & 1u) * 2u;
+    const uint nb = a.n_in / 32u;
+    const uint b0 = nb * ks / uint(KS), b1 = nb * (ks + 1u) / uint(KS);
+    float acc0[RT], acc1[RT];
+    device const uchar* rp[RT];
+    for (int r = 0; r < RT; ++r) {
+        acc0[r] = 0.0f;
+        acc1[r] = 0.0f;
+        const uint row = min((rt0 + uint(r)) * 8u + fm, a.n_out - 1u);
+        rp[r] = W + ulong(row) * ulong(a.row_bytes);
+    }
+    if (rt0 < nrt_total) {
+        for (uint b = b0; b < b1; ++b) {
+            simdgroup_half8x8 B0, B1, B2, B3;
+            simdgroup_load(B0, xp + b * 32u + 0u,  a.x_stride, ulong2(0, 0), true);
+            simdgroup_load(B1, xp + b * 32u + 8u,  a.x_stride, ulong2(0, 0), true);
+            simdgroup_load(B2, xp + b * 32u + 16u, a.x_stride, ulong2(0, 0), true);
+            simdgroup_load(B3, xp + b * 32u + 24u, a.x_stride, ulong2(0, 0), true);
+            for (int r = 0; r < RT; ++r) {
+                device const uchar* blk = rp[r] + ulong(b) * 34ul;
+                const float d = float(*(device const half*)blk);
+                device const uchar* q = blk + 2;
+                const char2 c0 = *(device const char2*)(q + 0u + fn);
+                const char2 c1 = *(device const char2*)(q + 8u + fn);
+                const char2 c2 = *(device const char2*)(q + 16u + fn);
+                const char2 c3 = *(device const char2*)(q + 24u + fn);
+                simdgroup_half8x8 A0, A1, A2, A3;
+                A0.thread_elements()[0] = half(c0.x); A0.thread_elements()[1] = half(c0.y);
+                A1.thread_elements()[0] = half(c1.x); A1.thread_elements()[1] = half(c1.y);
+                A2.thread_elements()[0] = half(c2.x); A2.thread_elements()[1] = half(c2.y);
+                A3.thread_elements()[0] = half(c3.x); A3.thread_elements()[1] = half(c3.y);
+                simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_multiply_accumulate(C, A0, B0, C);
+                simdgroup_multiply_accumulate(C, A1, B1, C);
+                simdgroup_multiply_accumulate(C, A2, B2, C);
+                simdgroup_multiply_accumulate(C, A3, B3, C);
+                acc0[r] = fma(d, C.thread_elements()[0], acc0[r]);
+                acc1[r] = fma(d, C.thread_elements()[1], acc1[r]);
+            }
+        }
+    }
+    if (KS == 1) {
+        for (int r = 0; r < RT; ++r) {
+            const uint row = (rt0 + uint(r)) * 8u + fm;
+            if (row < a.n_out) {
+                if (int(fn) < NTOK) y[ulong(fn) * a.y_stride + row] = acc0[r];
+                if (int(fn + 1u) < NTOK) y[ulong(fn + 1u) * a.y_stride + row] = acc1[r];
+            }
+        }
+    } else {
+        for (int r = 0; r < RT; ++r) {
+            const uint base = ((ks * uint(RS) + rs) * uint(RT) + uint(r)) * 64u;
+            red[base + lane] = acc0[r];
+            red[base + 32u + lane] = acc1[r];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ks == 0 && rt0 < nrt_total) {
+            for (int r = 0; r < RT; ++r) {
+                float t0 = 0.0f, t1 = 0.0f;
+                for (uint k = 0; k < uint(KS); ++k) {
+                    const uint base = ((k * uint(RS) + rs) * uint(RT) + uint(r)) * 64u;
+                    t0 += red[base + lane];
+                    t1 += red[base + 32u + lane];
+                }
+                const uint row = (rt0 + uint(r)) * 8u + fm;
+                if (row < a.n_out) {
+                    if (int(fn) < NTOK) y[ulong(fn) * a.y_stride + row] = t0;
+                    if (int(fn + 1u) < NTOK) y[ulong(fn + 1u) * a.y_stride + row] = t1;
+                }
+            }
+        }
+    }
+}
+#define GMQ8(RT, SG, KS) template [[host_name("gemm16_q8_" #RT "_" #SG "_" #KS)]] kernel decltype(gemm16_q8<RT, SG, KS>) gemm16_q8<RT, SG, KS>;
+GMQ8(1, 4, 1) GMQ8(2, 4, 1) GMQ8(4, 4, 1) GMQ8(1, 8, 1) GMQ8(2, 8, 1) GMQ8(2, 8, 2) GMQ8(1, 4, 2) GMQ8(1, 4, 4) GMQ8(1, 8, 4) GMQ8(1, 8, 8)
 #endif   // STRATA_METAL_F16
 
 // gemv_cat: two matrices of the same format and n_in over the same x in one dispatch - rows [0, n_split) are W's
