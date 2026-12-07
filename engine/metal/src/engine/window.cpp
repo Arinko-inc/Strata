@@ -413,8 +413,16 @@ private:
     strata::kernels::SamplerParams samp_;
     const int32_t* samp_hist_ = nullptr;
     int samp_hist_len_ = 0;
-    mtl::Buffer sbias_, shist_, scv_, sci_;
+    mtl::Buffer sbias_, sbias_ban_, shist_, scv_, sci_;
     size_t shist_cap_ = 0, sbias_cap_ = 0;
+    bool ban_on_ = false;
+    std::vector<uint32_t> ban_mask_;
+    bool is_banned(int64_t tok) const {
+        if (!ban_on_ || tok < 0 || tok >= n_vocab_) return false;
+        const size_t w = (size_t) tok >> 5;
+        return w < ban_mask_.size() && ((ban_mask_[w] >> ((uint32_t) tok & 31u)) & 1u) != 0u;
+    }
+    bool load_logit_ban_mask(std::string& err);
     uint64_t samp_windows_ = 0;
     std::map<std::string, mtl::Pipeline> pcache_;
     bool nb_ = false;
@@ -916,6 +924,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         if (W_.handle == nullptr) { err = "metal window: cannot wrap " + shard1 + " as a Metal buffer"; return false; }
     }
     n_vocab_ = (int64_t) T("output.weight").shape[1];
+    if (!load_logit_ban_mask(err)) return false;
     if (const gguf::Tensor* e0 = f_.find("blk.0.ffn_gate_exps.weight")) gyro_dense_ = e0->type >= 144;
     {
         using namespace strata_metal;
@@ -2565,7 +2574,14 @@ bool Window::run_slots(const int* rows, int S, const int32_t* tokens, const int6
     static const bool one_window = !(std::getenv("STRATA_METAL_BATCH_ROWS") && std::string(std::getenv("STRATA_METAL_BATCH_ROWS")) == "0");
     if (one_window && bigs_ok_) {
         activate(0);
-        return run_rows(rows, S, tokens, pos, out, err);
+        if (!run_rows(rows, S, tokens, pos, out, err)) return false;
+        if (ban_on_) {
+            strata::kernels::SamplerParams gsp{};
+            gsp.greedy = true;
+            if (!sample_run(0, S, gsp, nullptr, 0, err)) return false;
+            for (int t = 0; t < S; ++t) out[t] = tokout_.as<int32_t>()[t];
+        }
+        return true;
     }
     bool ok = true;
     for (int t = 0; t < S && ok; ++t) {
@@ -2573,7 +2589,14 @@ bool Window::run_slots(const int* rows, int S, const int32_t* tokens, const int6
         activate(rows[t] + 1);
         // a one-token window commits its row in its own step; commit(1) adds the PLE history and the session's token pair,
         // which read buffers the next window rewrites
-        ok = run(1, tokens + t, pos[t], true, out + t, err) && commit(1, err);
+        ok = run(1, tokens + t, pos[t], true, out + t, err);
+        if (ok && ban_on_) {
+            strata::kernels::SamplerParams gsp{};
+            gsp.greedy = true;
+            ok = sample_run(0, 1, gsp, nullptr, 0, err);
+            if (ok) out[t] = tokout_.as<int32_t>()[0];
+        }
+        if (ok) ok = commit(1, err);
     }
     activate(0);
     return ok;
@@ -3843,9 +3866,76 @@ void Window::set_sampling(const strata::kernels::SamplerParams* sp, const int32_
     samp_hist_len_ = hist_len;
 }
 
+bool Window::load_logit_ban_mask(std::string& err) {
+    const char* path = std::getenv("STRATA_LOGIT_BAN_FILE");
+    if (!path || !*path) return true;
+    if (n_vocab_ <= 0 || n_vocab_ > 64 * 4096) {
+        err = "metal logit ban: invalid vocabulary size";
+        return false;
+    }
+    std::FILE* f = std::fopen(path, "rb");
+    if (!f) { err = std::string("metal logit ban: cannot open ") + path; return false; }
+    struct Closer { std::FILE* f; ~Closer() { std::fclose(f); } } closer{f};
+    if (fseeko(f, 0, SEEK_END) != 0) { err = "metal logit ban: seek failed"; return false; }
+    const off_t fsize = ftello(f);
+    const uint64_t words = ((uint64_t) n_vocab_ + 31u) / 32u;
+    const uint64_t expect = 16u + words * 4u;
+    if (fsize < 0 || (uint64_t) fsize != expect) { err = "metal logit ban: file size mismatch"; return false; }
+    if (fseeko(f, 0, SEEK_SET) != 0) { err = "metal logit ban: rewind failed"; return false; }
+    uint32_t hdr[4] = {};
+    if (std::fread(hdr, 4, 4, f) != 4 || std::memcmp(&hdr[0], "SBMK", 4) != 0 ||
+        hdr[1] != (uint32_t) n_vocab_ || hdr[2] >= (uint32_t) n_vocab_ || hdr[3] != 0u) {
+        err = "metal logit ban: invalid header or vocabulary mismatch";
+        return false;
+    }
+    std::vector<uint32_t> mask((size_t) words, 0u);
+    if (std::fread(mask.data(), 4, (size_t) words, f) != (size_t) words) {
+        err = "metal logit ban: truncated payload";
+        return false;
+    }
+    const uint32_t rem = (uint32_t) n_vocab_ & 31u;
+    if (rem != 0u && (mask.back() >> rem) != 0u) {
+        err = "metal logit ban: non-zero padding bits past vocabulary";
+        return false;
+    }
+    uint64_t counted = 0;
+    for (uint32_t w : mask) counted += (uint64_t) __builtin_popcount(w);
+    if (counted != hdr[2]) {
+        err = "metal logit ban: banned_count mismatch";
+        return false;
+    }
+    if (n_vocab_ == 248320) {
+        const uint32_t protected_ids[] = {248044u, 248045u, 248058u, 248059u, 248068u, 248069u};
+        for (uint32_t id : protected_ids) {
+            if (((mask[id >> 5] >> (id & 31u)) & 1u) != 0u) {
+                err = "metal logit ban: bans protected Qwen4 control token " + std::to_string(id);
+                return false;
+            }
+        }
+    }
+    sbias_ban_ = cx_->alloc(4 * (size_t) n_vocab_);
+    if (!sbias_ban_.handle) { err = "metal logit ban: buffer allocation failed"; return false; }
+    float* dst = sbias_ban_.as<float>();
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    for (int64_t i = 0; i < n_vocab_; ++i) {
+        const bool banned = ((mask[(size_t) i >> 5] >> ((uint32_t) i & 31u)) & 1u) != 0u;
+        dst[i] = banned ? neg_inf : 0.0f;
+    }
+    ban_mask_ = std::move(mask);
+    ban_on_ = true;
+    std::fprintf(stderr, "strata metal: logit ban mask loaded (%u tokens masked) from %s\n", hdr[2], path);
+    return true;
+}
+
 bool Window::sample_rows(int Tn, int32_t* out, std::string& err) {
-    if (!samp_on_ || Tn < 1 || Tn > MAXT) return true;
-    if (!sample_run(0, Tn, samp_, samp_hist_, samp_hist_len_, err)) return false;
+    if ((!samp_on_ && !ban_on_) || Tn < 1 || Tn > MAXT) return true;
+    if (samp_on_) {
+        if (!sample_run(0, Tn, samp_, samp_hist_, samp_hist_len_, err)) return false;
+    } else {
+        strata::kernels::SamplerParams gsp{};
+        gsp.greedy = true;
+        if (!sample_run(0, Tn, gsp, nullptr, 0, err)) return false;
+    }
     for (int t = 0; t < Tn; ++t) out[t] = tokout_.as<int32_t>()[t];
     return true;
 }
@@ -3870,6 +3960,7 @@ bool Window::sample_run(int row0, int n, const strata::kernels::SamplerParams& s
     const bool greedy = sp.greedy || sp.temperature <= 0.0f;
     uint32_t flags = greedy ? 2u : 0u;
     // the logit bias: a device array of n_vocab floats (unified memory: read as it is, copied into the sampler's own buffer)
+    const mtl::Buffer* bias_buf = &sbias_;
     if (sp.logit_bias != nullptr) {
         if (sbias_cap_ < 4 * (size_t) V) {   // (an earlier request without a bias left the 16-byte stand-in)
             if (sbias_.handle) cx_->free(sbias_);
@@ -3877,6 +3968,15 @@ bool Window::sample_run(int row0, int n, const strata::kernels::SamplerParams& s
             sbias_cap_ = 4 * (size_t) V;
         }
         std::memcpy(sbias_.ptr, strata::gpu::host_view(sp.logit_bias), 4 * (size_t) V);   // (a cudaMalloc'd array: the runtime's CPU view)
+        if (ban_on_) {
+            float* dst = sbias_.as<float>();
+            const float neg_inf = -std::numeric_limits<float>::infinity();
+            for (int64_t i = 0; i < V; ++i)
+                if (((ban_mask_[(size_t) i >> 5] >> ((uint32_t) i & 31u)) & 1u) != 0u) dst[i] = neg_inf;
+        }
+        flags |= 1u;
+    } else if (ban_on_) {
+        bias_buf = &sbias_ban_;
         flags |= 1u;
     } else if (!sbias_.handle) {
         sbias_ = cx_->alloc(16);
@@ -3915,7 +4015,7 @@ bool Window::sample_run(int row0, int n, const strata::kernels::SamplerParams& s
     mtl::Dispatch d1, d2;
     d1.p = P(lsmp_, "samp_part", {}, "samp_part");
     const size_t cand_off = 4 * (size_t) row0 * PARTS * 64;
-    d1.args = {mtl::Arg::B(lm_, 4 * (size_t) row0 * (size_t) V), mtl::Arg::B(sbias_), mtl::Arg::B(shist_), mtl::Arg::B(scv_, cand_off), mtl::Arg::B(sci_, cand_off), mtl::Arg::V(a)};
+    d1.args = {mtl::Arg::B(lm_, 4 * (size_t) row0 * (size_t) V), mtl::Arg::B(*bias_buf), mtl::Arg::B(shist_), mtl::Arg::B(scv_, cand_off), mtl::Arg::B(sci_, cand_off), mtl::Arg::V(a)};
     d1.grid[0] = PARTS; d1.grid[1] = (uint32_t) Tn; d1.tg[0] = 256;
     d2.p = P(lsmp_, "samp_pick", {}, "samp_pick");
     d2.args = {mtl::Arg::B(scv_, cand_off), mtl::Arg::B(sci_, cand_off), mtl::Arg::B(tokout_, 4 * (size_t) row0), mtl::Arg::V(a)};

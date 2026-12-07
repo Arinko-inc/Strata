@@ -118,8 +118,9 @@ struct Window::Df2 {
     int64_t nd = 0;
     const mtl::Buffer* head_buf = nullptr;   // STRATA_DF2_HEAD=native: the target's own rows (Q6_K ...) through the engine's GEMV
     gguf::Tensor head_t;
-    mtl::Buffer own_head, vmap, hq, hsc;     // hq / hsc: the draft head requantized to Q8_0 (int8 [nd][2560], half [nd][80])
+    mtl::Buffer own_head, vmap, hq, hsc;     // hq / hsc: the draft head requantized to Q8_0 or Q4_0
     bool head_q8 = true;
+    bool head_q4 = false;
     bool use_map = false;
     // state and activations
     mtl::Buffer kring[8], vring[8];
@@ -347,15 +348,82 @@ bool Window::df2_bind(const std::string& vocab_file, std::string& err) {
     const gguf::Tensor& out_t = T("output.weight");
     {
         const char* hm = std::getenv("STRATA_DF2_HEAD");
-        d.head_q8 = !(hm && std::string(hm) == "native");
+        const char* q4 = std::getenv("STRATA_DF2_HEAD_Q4");
+        const bool native = hm && std::string(hm) == "native";
+        d.head_q4 = !native && ((hm && std::string(hm) == "q4") || (q4 && std::string(q4) == "1"));
+        d.head_q8 = !native && !d.head_q4;
         // STRATA_DF2_HEAD=native: the target's own head, whole (the community drafter's): no draft vocabulary, no gathered copy, the engine's GEMV on the target's rows
-        if (!d.head_q8) vocab.clear();
+        if (native) vocab.clear();
+    }
+    if (ban_on_ && (d.head_q8 || d.head_q4)) {
+        std::vector<int32_t> filtered;
+        if (vocab.empty()) {
+            filtered.reserve((size_t) n_vocab_);
+            for (int64_t i = 0; i < n_vocab_; ++i)
+                if (!is_banned(i)) filtered.push_back((int32_t) i);
+        } else {
+            filtered.reserve(vocab.size());
+            for (int32_t id : vocab)
+                if (!is_banned(id)) filtered.push_back(id);
+        }
+        if (filtered.empty()) { err = "dflash2: logit ban mask leaves empty draft vocabulary"; return false; }
+        vocab = std::move(filtered);
     }
     d.nd = vocab.empty() ? n_vocab_ : (int64_t) vocab.size();
     d.use_map = !vocab.empty();
     d.vmap = A(vocab.empty() ? 16 : 4 * vocab.size());
     if (!vocab.empty()) std::memcpy(d.vmap.ptr, vocab.data(), 4 * vocab.size());
-    if (d.head_q8) {
+    if (d.head_q4) {
+        // the head rows of the draft vocabulary requantized to Q4_0 in df2_mma4's fragment order: half the bandwidth of Q8_0 (lossless target verify)
+        const size_t rb = ref::row_bytes(out_t.type, N);
+        const uint64_t nrow = (uint64_t) d.nd, nb = N / 32;
+        const uint64_t nrt = (nrow + 7) / 8;
+        d.hq = A(nrt * nb * 32 * 4 + 4096);       // fragment order: [row tile][block][lane] uint32 (8 nibbles)
+        d.hsc = A(nrt * nb * 8 * 2 + 4096);       // half scales [row tile][block][8 rows]
+        std::memset(d.hq.ptr, 0, d.hq.bytes);
+        std::memset(d.hsc.ptr, 0, d.hsc.bytes);
+        std::atomic<bool> bad_scale{false};
+        std::vector<std::thread> th;
+        const unsigned nth = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+        for (unsigned k = 0; k < nth; ++k)
+            th.emplace_back([&, k] {
+                std::vector<float> tmpf(N);
+                uint8_t q4[32];
+                for (uint64_t i = k; i < nrow; i += nth) {
+                    if (bad_scale.load(std::memory_order_relaxed)) return;
+                    const uint64_t tok = vocab.empty() ? i : (uint64_t) vocab[i];
+                    ref::dequant(out_t.type, (const uint8_t*) W_.ptr + out_t.offset + tok * rb, tmpf.data(), N);
+                    const uint64_t rt = i / 8, fmr = i % 8;
+                    for (uint64_t b = 0; b < nb; ++b) {
+                        const float* x = tmpf.data() + b * 32;
+                        float amax = 0.0f, vmax = 0.0f;
+                        for (int j = 0; j < 32; ++j) {
+                            const float v = x[j];
+                            if (!std::isfinite(v)) { bad_scale.store(true, std::memory_order_relaxed); return; }
+                            const float av = std::fabs(v);
+                            if (av > amax) { amax = av; vmax = v; }
+                        }
+                        const __fp16 dh = (__fp16) (vmax / -8.0f);
+                        const float df = (float) dh;
+                        if (!std::isfinite(df)) { bad_scale.store(true, std::memory_order_relaxed); return; }
+                        const float id = df != 0.0f ? 1.0f / df : 0.0f;
+                        for (int j = 0; j < 32; ++j)
+                            q4[j] = (uint8_t) std::clamp((int) std::floor(x[j] * id + 8.5f), 0, 15);
+                        std::memcpy(d.hsc.as<uint8_t>() + ((rt * nb + b) * 8 + fmr) * 2, &dh, 2);
+                        for (int lane = 0; lane < 32; ++lane) {
+                            const int qid = lane >> 2, fm = (qid & 4) + ((lane >> 1) & 3), fn = (qid & 2) * 2 + (lane & 1) * 2;
+                            if ((uint64_t) fm != fmr) continue;
+                            uint32_t w = 0;
+                            for (int s2 = 0; s2 < 4; ++s2)
+                                for (int e = 0; e < 2; ++e) w |= (uint32_t) q4[8 * s2 + fn + e] << (4 * (2 * s2 + e));
+                            d.hq.as<uint32_t>()[(rt * nb + b) * 32 + lane] = w;
+                        }
+                    }
+                }
+            });
+        for (auto& x : th) x.join();
+        if (bad_scale.load(std::memory_order_relaxed)) { err = "dflash2: non-finite weight encountered while quantizing Q4_0 draft head"; return false; }
+    } else if (d.head_q8) {
         // the head rows of the draft vocabulary requantized to Q8_0 (the target's Q6_K / ... rows dequantized first) in df2_mm's layout: 3x fewer
         // cycles per round than the engine's GEMV on the Q6_K rows (STRATA_DF2_HEAD=native keeps those).  The logits differ by the Q8_0 rounding.
         const size_t rb = ref::row_bytes(out_t.type, N);
@@ -444,8 +512,11 @@ bool Window::df2_bind(const std::string& vocab_file, std::string& err) {
     d.rowlog = A((size_t) DF2_RING * N * 2);
     { const char* fe = std::getenv("STRATA_DF2_FUSE_H"); d.fuse_h = !(fe && fe[0] == '0'); }
     d.bound = true;
+    const char* head_desc = d.head_q4 ? (d.use_map ? "as Q4_0" : "as Q4_0, the whole head")
+                          : d.head_q8 ? (d.use_map ? "as Q8_0" : "as Q8_0, the whole head")
+                                      : "native";
     std::fprintf(stderr, "strata metal: DFlash2 drafter ready (%.0f MiB: pack %.0f, %lld-token draft head %s), in %.0f ms\n", d.bytes / 1048576.0,
-                 (d.wq.bytes + d.pack.bytes) / 1048576.0, (long long) d.nd, d.head_q8 ? (d.use_map ? "as Q8_0" : "as Q8_0, the whole head") : "native", now_ms() - t0);
+                 (d.wq.bytes + d.pack.bytes) / 1048576.0, (long long) d.nd, head_desc, now_ms() - t0);
     return true;
 }
 
@@ -660,8 +731,8 @@ void Window::df2_block_list(std::vector<mtl::Dispatch>& ds) {
     }
     df2_rms(ds, d.h, d.fn, "norm.weight", B);
     const int ND = d.ndraft;
-    if (d.head_q8) {
-        {   // rows 1..ND of fn to half (unless the final norm wrote them), then the Q8_0 head rows on the matrix units (8 columns wide whatever ND is: the cap saves top-k and selector work)
+    if (d.head_q8 || d.head_q4) {
+        {   // rows 1..ND of fn to half (unless the final norm wrote them), then the Q8_0 / Q4_0 head rows on the matrix units (8 columns wide whatever ND is: the cap saves top-k and selector work)
             if (!d.fuse_h) {
                 const uint32_t n = (uint32_t) ND * N;
                 mtl::Dispatch c;
@@ -673,7 +744,8 @@ void Window::df2_block_list(std::vector<mtl::Dispatch>& ds) {
             }
             struct MmaQArgs { uint32_t K, rows, y_stride, x_stride; } ha{(uint32_t) N, (uint32_t) d.nd, (uint32_t) d.nd, (uint32_t) N};
             mtl::Dispatch h8;
-            h8.p = P(ldf2_, "df2_mma8_2_4", {}, "df2_mma8_2_4");
+            const char* hfn = d.head_q4 ? "df2_mma4_2_4" : "df2_mma8_2_4";
+            h8.p = P(ldf2_, hfn, {}, hfn);
             h8.args = {mtl::Arg::B(d.hq), mtl::Arg::B(d.hsc), mtl::Arg::B(d.xh, d.fuse_h ? (size_t) N * 2 : 0), mtl::Arg::B(d.logits), mtl::Arg::V(ha)};
             h8.grid[0] = (((uint32_t) d.nd + 7) / 8 + 7) / 8;
             h8.tg[0] = 4 * 32;
@@ -703,7 +775,7 @@ void Window::df2_block_list(std::vector<mtl::Dispatch>& ds) {
         push(ds, tm);
     }
     // the selector's hidden projection over the same 7 rows (it reads rows 1..7 of fn)
-    df2_mmn(ds, "candidate_selector.hidden_projection.weight", d.fn, (size_t) N * 4, N, d.hsel, 256, ND, d.head_q8);   // (the head just rounded rows 1..ND to half)
+    df2_mmn(ds, "candidate_selector.hidden_projection.weight", d.fn, (size_t) N * 4, N, d.hsel, 256, ND, d.head_q8 || d.head_q4);   // (the head just rounded rows 1..ND to half)
     {
         struct SelArgs { uint32_t rank, rows; } sa{(uint32_t) d.rank, (uint32_t) ND};
         mtl::Dispatch sd;
