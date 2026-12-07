@@ -27,7 +27,7 @@ struct ConvArgs { uint32_t rows, H, group, dyn_stride, has_resid; };
 struct NrArgs { uint32_t in_stride, slot_mod, heads; float eps; uint32_t has_rope; };
 struct CopyArgs { uint32_t slot_mod, rows, cols; };
 struct SwArgs { uint32_t n; };
-struct AttnArgs { uint32_t ring, window; };
+struct AttnArgs { uint32_t ring, window, nh, nkv; };
 struct TkArgs { int32_t n; };
 struct TkMArgs { int32_t use_map; };
 struct SelArgs { uint32_t rank, rows; };
@@ -368,7 +368,7 @@ int main(int argc, char** argv) {
             nrd(ds, q, y.qn, ctxpos, rtb, qn, B, NH, KQ, 0, true);
             nrd(ds, k, y.kn, ctxpos, rtb, kblk, B, NKV, KV, 0, false);
             {   // attention
-                AttnArgs aa{RING, WINDOW}; mtl::Dispatch d; d.p = pipe("df2_attn_part", 0);
+                AttnArgs aa{RING, WINDOW, NH, NKV}; mtl::Dispatch d; d.p = pipe("df2_attn_part", 0);
                 d.args = {mtl::Arg::B(qn), mtl::Arg::B(kring[l]), mtl::Arg::B(vring[l]), mtl::Arg::B(kblk), mtl::Arg::B(v), mtl::Arg::B(anchor_pos), mtl::Arg::B(part), mtl::Arg::V(aa)};
                 d.grid[0] = 8; d.grid[1] = 33; d.tg[0] = 64; ds.push_back(d);
                 mtl::Dispatch m; m.p = pipe("df2_attn_merge", 0);

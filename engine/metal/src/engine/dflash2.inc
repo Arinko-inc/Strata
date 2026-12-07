@@ -23,9 +23,13 @@ bool Window::taps_enable(const std::vector<int>& layers, bool block_input, std::
     }
     if (layers.empty()) { err = "metal taps: no layers"; return false; }
     for (int i = 0; i < 64; ++i) tap_slot_[i] = -1;
+    const auto style = block_input ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output;
     for (size_t i = 0; i < layers.size(); ++i) {
-        const int tl = block_input ? layers[i] + 1 : layers[i];
-        if (tl < 0 || tl >= G_NL) { err = "metal taps: layer " + std::to_string(tl) + " is out of range"; return false; }
+        if (!strata::core::tap_plan::requested_ok(layers[i], G_NL)) {
+            err = "metal taps: layer " + std::to_string(layers[i]) + " is out of range";
+            return false;
+        }
+        const int tl = strata::core::tap_plan::layer_of(layers[i], style);
         tap_slot_[tl] = (int) i;
     }
     {
@@ -196,9 +200,20 @@ bool Window::df2_open(const std::string& path, std::string& err) {
     if (cfg.count("eps")) d->eps = (float) std::atof(cfg["eps"].c_str());
     const bool head_ok = d->NH > 0 && d->NKV > 0 && (d->NH % 4 == 0) && (d->NH % (4 * d->NKV) == 0);
     if (geti("hidden", 0) != N || !head_ok || geti("head_dim", 0) != 128 || d->rank != 256 || d->L > 8 || d->window + 16 > DF2_RING ||
-        d->I <= 0 || (d->I % 32 != 0) || d->group <= 0 || (N % d->group != 0) || d->taps.empty()) {
+        d->I <= 0 || (d->I % 32 != 0) || d->group <= 0 || (N % d->group != 0) || geti("conv_kernel", 2) != 2 || d->taps.empty()) {
         err = "dflash2: the pack's shape is not supported by this Metal engine";
         return false;
+    }
+    const uint64_t expected_dyn = (uint64_t) (4 * (N / d->group));
+    for (int l = 0; l < d->L; ++l) {
+        for (const char* suf : {"attention_conv.kernel_projection.weight", "mlp_conv.kernel_projection.weight"}) {
+            const std::string name = "layers." + std::to_string(l) + "." + suf;
+            const auto it = d->ten.find(name);
+            if (it == d->ten.end() || it->second.shape.size() < 2 || it->second.shape[1] != expected_dyn) {
+                err = "dflash2: " + name + " has an unsupported dynamic conv projection width";
+                return false;
+            }
+        }
     }
     df2_ = d.release();
     return true;
