@@ -118,6 +118,7 @@ bool window_run(void* w, int T, const int32_t* tokens, int64_t pos0, bool head, 
 bool window_commit(void* w, int n_keep, std::string& err);
 bool window_copy_logits(void* w, int t, float* host);
 void window_set_sampling(void* w, const strata::kernels::SamplerParams* sp, const int32_t* hist, int hist_len);
+bool window_check_logit_bias(void* w, const std::vector<float>& bias, std::string& err);
 const float* window_logits(void* w, int t);   // row t of the last window's head logits, null past its rows (#879)
 bool window_sample_slot_row(void* w, int row, const strata::kernels::SamplerParams& sp, const int32_t* hist, int hist_len, int32_t* tok, std::string& err);
 bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& slots, std::string& err);
@@ -1001,6 +1002,9 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     if (!bias.empty() && bias.size() != (size_t) n_vocab_) {
         err = "logit_bias vocabulary size mismatch"; return false;
     }
+#if defined(STRATA_GPU_METAL)
+    if (!strata::metal_engine::window_check_logit_bias(metal_, bias, err)) return false;
+#endif
     if (bias != logit_bias_host_ && !bias.empty()) {
         const size_t bytes = bias.size() * sizeof(float);
         if ((!logit_bias_device_ && cudaMalloc((void**) &logit_bias_device_, bytes) != cudaSuccess) ||
@@ -6332,6 +6336,9 @@ bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std
         return true;
     }
     if (bias.size() != (size_t) n_vocab_) { err = "logit_bias vocabulary size mismatch"; return false; }
+#if defined(STRATA_GPU_METAL)
+    if (!strata::metal_engine::window_check_logit_bias(metal_, bias, err)) return false;
+#endif
     const size_t bytes = bias.size() * sizeof(float);
     if (slot_bias_dev_[(size_t) slot] == nullptr) {
         float* d = nullptr;

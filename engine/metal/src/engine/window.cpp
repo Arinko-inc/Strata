@@ -263,6 +263,7 @@ public:
     // The request's sampling for the head rows of the windows that follow (sample.metal): null = greedy, the in-graph argmax.  `hist` is the penalty
     // history, Tn rows of hist_len tokens (the last penalty_last_n of a row count, -1 = unused), read when the window's rows are sampled.
     void set_sampling(const strata::kernels::SamplerParams* sp, const int32_t* hist, int hist_len);
+    bool check_logit_bias(const std::vector<float>& bias, std::string& err) const;
     bool sample_rows(int Tn, int32_t* out, std::string& err);
     bool sample_slot_row(int row, const strata::kernels::SamplerParams& sp, const int32_t* hist, int hist_len, int32_t* tok, std::string& err);   // one slot's row of a batch window, its own params
     bool sample_run(int row0, int n, const strata::kernels::SamplerParams& sp, const int32_t* hist, int hl, std::string& err);   // after run(): replaces out[0..Tn) (and tokout_) by the sampled tokens
@@ -3927,6 +3928,17 @@ bool Window::load_logit_ban_mask(std::string& err) {
     return true;
 }
 
+bool Window::check_logit_bias(const std::vector<float>& bias, std::string& err) const {
+    if (!ban_on_ || bias.empty()) return true;
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    const int64_t n = std::min<int64_t>(n_vocab_, (int64_t) bias.size());
+    for (int64_t i = 0; i < n; ++i) {
+        if (!is_banned(i) && !std::isnan(bias[(size_t) i]) && bias[(size_t) i] > neg_inf) return true;
+    }
+    err = "logit_bias combined with STRATA_LOGIT_BAN_FILE bans the entire vocabulary";
+    return false;
+}
+
 bool Window::sample_rows(int Tn, int32_t* out, std::string& err) {
     if ((!samp_on_ && !ban_on_) || Tn < 1 || Tn > MAXT) return true;
     if (samp_on_) {
@@ -4104,6 +4116,9 @@ bool window_sample_slot_row(void* w, int row, const strata::kernels::SamplerPara
 }
 void window_set_sampling(void* w, const strata::kernels::SamplerParams* sp, const int32_t* hist, int hist_len) {
     ((Window*) w)->set_sampling(sp, hist, hist_len);
+}
+bool window_check_logit_bias(void* w, const std::vector<float>& bias, std::string& err) {
+    return w == nullptr || ((Window*) w)->check_logit_bias(bias, err);
 }
 bool window_run(void* w, int T, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, std::string& err) {
     // STRATA_LOGPOS (the quant yardstick, the KL harness): every window's head logits are read, also the prompt's

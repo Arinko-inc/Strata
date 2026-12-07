@@ -350,7 +350,7 @@ bool Window::df2_bind(const std::string& vocab_file, std::string& err) {
             if (b.handle) { cx_->free(b); b = {}; }
         };
         rel(d.hq); rel(d.hsc); rel(d.own_head); rel(d.vmap); rel(d.wq); rel(d.pack);
-        d.ten.clear(); d.scoff.clear(); d.taps.clear();
+        d.scoff.clear();
         d.loaded = false; d.bound = false; d.bytes = 0;
     };
     const gguf::Tensor& out_t = T("output.weight");
@@ -360,10 +360,10 @@ bool Window::df2_bind(const std::string& vocab_file, std::string& err) {
         const bool native = hm && std::string(hm) == "native";
         d.head_q4 = !native && ((hm && std::string(hm) == "q4") || (q4 && std::string(q4) == "1"));
         d.head_q8 = !native && !d.head_q4;
-        // STRATA_DF2_HEAD=native: the target's own head, whole (unless ban_on_ filters banned rows)
+        // STRATA_DF2_HEAD=native: the target's own head, whole (no extra head copy)
         if (native) vocab.clear();
     }
-    if (ban_on_) {
+    if (ban_on_ && (d.head_q8 || d.head_q4)) {
         std::vector<int32_t> filtered;
         if (vocab.empty()) {
             filtered.reserve((size_t) n_vocab_);
@@ -420,8 +420,10 @@ bool Window::df2_bind(const std::string& vocab_file, std::string& err) {
                         const __fp16 dh = (__fp16) df;
                         if (!std::isfinite((float) dh)) { bad_scale.store(true, std::memory_order_relaxed); return; }
                         const float id = df != 0.0f ? 1.0f / df : 0.0f;
-                        for (int j = 0; j < 32; ++j)
-                            q4[j] = (uint8_t) std::clamp((int) std::floor(x[j] * id + 8.5f), 0, 15);
+                        for (int j = 0; j < 32; ++j) {
+                            const volatile float scaled = x[j] * id;
+                            q4[j] = (uint8_t) std::clamp((int) std::floor((float) scaled + 8.5f), 0, 15);
+                        }
                         std::memcpy(d.hsc.as<uint8_t>() + ((rt * nb + b) * 8 + fmr) * 2, &dh, 2);
                         for (int lane = 0; lane < 32; ++lane) {
                             const int qid = lane >> 2, fm = (qid & 4) + ((lane >> 1) & 3), fn = (qid & 2) * 2 + (lane & 1) * 2;
